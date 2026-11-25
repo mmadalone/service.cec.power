@@ -1,0 +1,203 @@
+# Kodi Media Center language file
+# Addon Name: CEC Power Hooks
+# Addon id: service.cec.power
+# Addon Provider: madalone
+msgid ""
+msgstr ""
+"Project-Id-Version: KODI Addons\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-05-15 00:00+0000\n"
+"PO-Revision-Date: 2026-05-15 00:00+0000\n"
+"Last-Translator: madalone\n"
+"Language-Team: English\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Language: en_GB\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgctxt "Addon Summary"
+msgid "CEC for Kodi on Pi5: TV remote control, smart TV standby, pause on input switch, speaker wake"
+msgstr ""
+
+msgctxt "Addon Description"
+msgid "The sole HDMI-CEC stack for Kodi on Pi5 / Kodi 21 (switch off Kodi's own CEC Adapter peripheral, both entries on a Pi 5). Passes the TV remote's keys to Kodi as remote buttons, sends the TV to standby only when Kodi is the confirmed active source, wakes/switches to Kodi on screensaver dismiss, pauses playback when the TV switches input or turns off, and can boost the volume to wake external speakers. Supports a runtime gaming-mode override (toggle via keymap or kodi-send)."
+msgstr ""
+
+#. category label
+msgctxt "#30001"
+msgid "General"
+msgstr ""
+
+#. group: TV standby
+msgctxt "#30010"
+msgid "TV standby on screensaver"
+msgstr ""
+
+msgctxt "#30011"
+msgid "Send TV to standby when screensaver activates"
+msgstr ""
+
+msgctxt "#30012"
+msgid "Delay before TV standby (minutes)"
+msgstr ""
+
+msgctxt "#30013"
+msgid "Only standby when Kodi is the active HDMI source"
+msgstr ""
+
+msgctxt "#30014"
+msgid "Probe CEC bus for active source before standby"
+msgstr ""
+
+msgctxt "#30015"
+msgid "Send standby even when active source is unknown (advanced)"
+msgstr ""
+
+msgctxt "#30016"
+msgid "Probe interval while screensaver is active (seconds, 0 = single probe just before standby)"
+msgstr ""
+
+#. group: TV wake
+msgctxt "#30020"
+msgid "TV wake on dismiss"
+msgstr ""
+
+msgctxt "#30021"
+msgid "Wake TV when screensaver is dismissed"
+msgstr ""
+
+msgctxt "#30022"
+msgid "Also switch HDMI input to Kodi (Active Source)"
+msgstr ""
+
+#. group: Pause on source switch
+msgctxt "#30050"
+msgid "Pause on TV source switch"
+msgstr ""
+
+msgctxt "#30051"
+msgid "Pause Kodi when the TV switches to another input"
+msgstr ""
+
+msgctxt "#30052"
+msgid "Resume when the TV switches back to Kodi"
+msgstr ""
+
+msgctxt "#30053"
+msgid "Input-switch debounce (milliseconds)"
+msgstr ""
+
+msgctxt "#30054"
+msgid "Switch TV back to Kodi when playback resumes"
+msgstr ""
+
+msgctxt "#30055"
+msgid "Pause playback when the TV is turned off"
+msgstr ""
+
+#. group: TV remote. Arrows, OK and Back always go to Kodi while the master toggle is on;
+#. Power, volume, mute and the TV's own menu buttons are never sent by the TV.
+msgctxt "#30060"
+msgid "TV remote"
+msgstr ""
+
+msgctxt "#30061"
+msgid "Control Kodi with the TV remote (arrows, OK and Back)"
+msgstr ""
+
+msgctxt "#30062"
+msgid "INFO button"
+msgstr ""
+
+msgctxt "#30063"
+msgid "TV GUIDE button"
+msgstr ""
+
+msgctxt "#30064"
+msgid "SUBTITLE button"
+msgstr ""
+
+msgctxt "#30065"
+msgid "Colour buttons"
+msgstr ""
+
+msgctxt "#30066"
+msgid "Number buttons (123 mode)"
+msgstr ""
+
+msgctxt "#30067"
+msgid "Channel +/- buttons"
+msgstr ""
+
+msgctxt "#30068"
+msgid "Play / pause / rewind / fast-forward (colour buttons in media mode)"
+msgstr ""
+
+#. group: Speaker wake
+msgctxt "#30070"
+msgid "Speaker wake"
+msgstr ""
+
+msgctxt "#30071"
+msgid "Hold this colour button to boost the volume and wake the speakers"
+msgstr ""
+
+msgctxt "#30072"
+msgid "Off"
+msgstr ""
+
+msgctxt "#30073"
+msgid "Red"
+msgstr ""
+
+msgctxt "#30074"
+msgid "Green"
+msgstr ""
+
+msgctxt "#30075"
+msgid "Yellow"
+msgstr ""
+
+msgctxt "#30076"
+msgid "Blue"
+msgstr ""
+
+msgctxt "#30077"
+msgid "Seconds at 100% volume"
+msgstr ""
+
+#. notification when Kodi's own CEC adapter (libCEC) holds the bus
+msgctxt "#30078"
+msgid "Kodi's CEC Adapter is on. Switch it off: Settings > System > Input > Peripherals (both entries)"
+msgstr ""
+
+#. group: Advanced
+msgctxt "#30030"
+msgid "Advanced"
+msgstr ""
+
+msgctxt "#30031"
+msgid "CEC device path"
+msgstr ""
+
+msgctxt "#30032"
+msgid "Physical address (override)"
+msgstr ""
+
+msgctxt "#30033"
+msgid "Verbose log output"
+msgstr ""
+
+msgctxt "#30034"
+msgid "Use broadcast for TV standby (for TVs that ignore a directed Standby)"
+msgstr ""
+
+#. group: Gaming-mode override
+msgctxt "#30040"
+msgid "Gaming-mode override"
+msgstr ""
+
+msgctxt "#30041"
+msgid "Gaming mode (suppresses standby; toggle with RunScript or kodi-send)"
+msgstr ""

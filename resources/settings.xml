@@ -1,0 +1,283 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<settings version="1">
+    <section id="cec.power">
+        <category id="general" label="30001">
+            <group id="1" label="30010">
+                <setting id="standby_on_screensaver" type="boolean" label="30011">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="standby_delay_minutes" type="integer" label="30012">
+                    <level>0</level>
+                    <default>5</default>
+                    <constraints>
+                        <minimum>0</minimum>
+                        <maximum>30</maximum>
+                        <step>1</step>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>true</popup>
+                    </control>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="standby_on_screensaver" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="standby_only_if_active" type="boolean" label="30013">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="standby_on_screensaver" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="standby_probe_active_source" type="boolean" label="30014">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <and>
+                                <condition setting="standby_on_screensaver" operator="is">true</condition>
+                                <condition setting="standby_only_if_active" operator="is">true</condition>
+                            </and>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="standby_periodic_probe_s" type="integer" label="30016">
+                    <level>1</level>
+                    <default>60</default>
+                    <constraints>
+                        <minimum>0</minimum>
+                        <maximum>300</maximum>
+                        <step>15</step>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>true</popup>
+                    </control>
+                    <dependencies>
+                        <dependency type="visible">
+                            <and>
+                                <condition setting="standby_on_screensaver" operator="is">true</condition>
+                                <condition setting="standby_only_if_active" operator="is">true</condition>
+                                <condition setting="standby_probe_active_source" operator="is">true</condition>
+                            </and>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="standby_on_unknown_state" type="boolean" label="30015">
+                    <level>2</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <and>
+                                <condition setting="standby_on_screensaver" operator="is">true</condition>
+                                <condition setting="standby_only_if_active" operator="is">true</condition>
+                            </and>
+                        </dependency>
+                    </dependencies>
+                </setting>
+            </group>
+            <group id="2" label="30020">
+                <setting id="wake_on_screensaver_dismiss" type="boolean" label="30021">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="wake_send_active_source" type="boolean" label="30022">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="wake_on_screensaver_dismiss" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+            </group>
+            <group id="5" label="30050">
+                <setting id="pause_on_input_switch" type="boolean" label="30051">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="pause_resume_on_return" type="boolean" label="30052">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="pause_on_input_switch" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="switch_source_on_resume" type="boolean" label="30054">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="pause_on_tv_off" type="boolean" label="30055">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="input_switch_debounce_ms" type="integer" label="30053">
+                    <level>1</level>
+                    <default>400</default>
+                    <constraints>
+                        <minimum>0</minimum>
+                        <maximum>2000</maximum>
+                        <step>50</step>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>true</popup>
+                    </control>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="pause_on_input_switch" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+            </group>
+            <group id="6" label="30060">
+                <setting id="remote_enabled" type="boolean" label="30061">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="remote_info" type="boolean" label="30062">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="remote_guide" type="boolean" label="30063">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="remote_subtitle" type="boolean" label="30064">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="remote_colour" type="boolean" label="30065">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="remote_numbers" type="boolean" label="30066">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="remote_channel" type="boolean" label="30067">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+                <setting id="remote_media" type="boolean" label="30068">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="remote_enabled" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+            </group>
+            <group id="7" label="30070">
+                <setting id="speaker_wake_key" type="integer" label="30071">
+                    <level>0</level>
+                    <default>1</default>
+                    <constraints>
+                        <options>
+                            <option label="30072">0</option>
+                            <option label="30073">1</option>
+                            <option label="30074">2</option>
+                            <option label="30075">3</option>
+                            <option label="30076">4</option>
+                        </options>
+                    </constraints>
+                    <control type="spinner" format="string"/>
+                </setting>
+                <setting id="speaker_wake_seconds" type="integer" label="30077">
+                    <level>0</level>
+                    <default>3</default>
+                    <constraints>
+                        <minimum>1</minimum>
+                        <maximum>60</maximum>
+                        <step>1</step>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>true</popup>
+                    </control>
+                </setting>
+            </group>
+            <group id="4" label="30040">
+                <setting id="gaming_mode" type="boolean" label="30041">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
+            </group>
+            <group id="3" label="30030">
+                <setting id="cec_device" type="string" label="30031">
+                    <level>2</level>
+                    <default>/dev/cec0</default>
+                    <control type="edit" format="string"/>
+                </setting>
+                <setting id="phys_addr" type="string" label="30032">
+                    <level>2</level>
+                    <default>1.0.0.0</default>
+                    <control type="edit" format="string"/>
+                </setting>
+                <setting id="standby_broadcast" type="boolean" label="30034">
+                    <level>2</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="debug_logging" type="boolean" label="30033">
+                    <level>2</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
+            </group>
+        </category>
+    </section>
+</settings>
