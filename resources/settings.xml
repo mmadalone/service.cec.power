@@ -144,6 +144,23 @@
                     </dependencies>
                 </setting>
             </group>
+            <group id="8" label="30080">
+                <setting id="mute_on_tv_off" type="boolean" label="30081">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="mute_keep_music" type="boolean" label="30082">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition setting="mute_on_tv_off" operator="is">true</condition>
+                        </dependency>
+                    </dependencies>
+                </setting>
+            </group>
             <group id="6" label="30060">
                 <setting id="remote_enabled" type="boolean" label="30061">
                     <level>0</level>

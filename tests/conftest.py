@@ -1,0 +1,571 @@
+"""Offline harness for service.cec.power: fake Kodi modules, a fake clock, a fake TV behind a
+fake cec-ctl, and Kodi 21.3's volume/mute rules. Nothing here touches /dev/cec0 or Kodi.
+
+Run with a memory cap and a time limit, e.g.:
+    (ulimit -v 3145728; timeout 240 python3 -m pytest -q tests)
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import resource
+import struct
+import subprocess as real_subprocess
+import sys
+import threading
+import types
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+# Mutation checks point this at a deliberately broken copy.
+SERVICE_PY = pathlib.Path(os.environ.get("CEC_SERVICE_PY", ROOT / "service.py"))
+
+# Belt and braces next to the shell's ulimit: a runaway test must not take the Pi down.
+_CAP = 3 << 30
+_soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
+if _soft == resource.RLIM_INFINITY or _soft > _CAP:
+    resource.setrlimit(resource.RLIMIT_AS, (_CAP, _hard if _hard != resource.RLIM_INFINITY
+                                            and _hard < _CAP else _hard))
+
+LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR = 0, 1, 2, 3
+
+DEFAULT_SETTINGS = {
+    "standby_on_screensaver": True,
+    "standby_delay_minutes": 10,
+    "standby_only_if_active": True,
+    "standby_probe_active_source": True,
+    "standby_on_unknown_state": False,
+    "standby_periodic_probe_s": 60,
+    "standby_broadcast": True,
+    "wake_on_screensaver_dismiss": True,
+    "wake_send_active_source": True,
+    "pause_on_input_switch": True,
+    "pause_resume_on_return": True,
+    "input_switch_debounce_ms": 400,
+    "switch_source_on_resume": True,
+    "pause_on_tv_off": True,
+    "mute_on_tv_off": True,
+    "mute_keep_music": True,
+    "remote_enabled": True,
+    "remote_info": True,
+    "remote_guide": True,
+    "remote_subtitle": True,
+    "remote_colour": True,
+    "remote_numbers": True,
+    "remote_channel": True,
+    "remote_media": True,
+    "speaker_wake_key": 1,
+    "speaker_wake_seconds": 3,
+    "gaming_mode": False,
+    # Never the real device: the follower is not started in tests anyway.
+    "cec_device": "/nonexistent/cec0",
+    "phys_addr": "1.0.0.0",
+    "debug_logging": False,
+}
+
+# ---------------------------------------------------------------- cec-ctl printouts
+# Built from v4l-utils 1.30.1 (cec-ctl.cpp transmit block, cec-log.cpp '\t%s: %s (0x%02x)',
+# cec-info.cpp cec_status2s), as printed with -s (no adapter info block).
+_HEADER = "Transmit from Playback Device 1 to TV (4 to 0):\nGIVE_DEVICE_POWER_STATUS (0x8f)\n"
+
+
+def _reply(value, name):
+    return (_HEADER + "    Received from TV (0):\n    REPORT_POWER_STATUS (0x90):\n"
+            "\tpwr-state: {0} (0x{1:02x})\n"
+            "\tSequence: 12 Tx Timestamp: 105.513s Rx Timestamp: 105.590s\n"
+            "\tApproximate response time: 29 ms\n".format(name, value))
+
+
+CEC_OUTPUTS = {
+    "on": _reply(0x00, "on"),
+    "standby": _reply(0x01, "standby"),
+    "to-on": _reply(0x02, "to-on"),
+    "to-standby": _reply(0x03, "to-standby"),
+    "reserved": _reply(0x04, "4"),
+    # ACKed but no reply (this TV in standby, or a reply later than the timeout)
+    "silent": _HEADER + "\tSequence: 13 Tx Timestamp: 106.000s Rx Timestamp: 106.500s\n"
+                        "\tApproximate response time: 452 ms\n\tTx, OK, Rx, Timeout\n",
+    "silent-busy": _HEADER + "\tSequence: 14 Tx Timestamp: 106.000s Rx Timestamp: 106.500s\n"
+                             "\tApproximate response time: 452 ms\n"
+                             "\tTx, OK, Arbitration Lost (1), Rx, Timeout\n",
+    # nothing at logical address 0 acknowledged
+    "nack": _HEADER + "\tSequence: 15 Tx Timestamp: 107.000s\n"
+                      "\tTx, Not Acknowledged (4), Max Retries\n",
+    "feature-abort": _HEADER + "    Received from TV (0):\n    FEATURE_ABORT (0x00):\n"
+                               "\tabort-msg: 143 (0x8f, GIVE_DEVICE_POWER_STATUS)\n"
+                               "\treason: unrecognized-op (0x00)\n"
+                               "\tSequence: 16 Tx Timestamp: 108.000s Rx Timestamp: 108.030s\n"
+                               "\tApproximate response time: 6 ms\n"
+                               "\tTx, OK, Rx, OK, Feature Abort\n",
+    "aborted": _HEADER + "\tSequence: 17 Tx Timestamp: 109.000s\n\tTx, Aborted\n",
+    "rx-aborted": _HEADER + "\tSequence: 18 Tx Timestamp: 109.000s Rx Timestamp: 109.100s\n"
+                            "\tTx, OK, Rx, Aborted\n",
+    "arb-lost": _HEADER + "\tSequence: 19 Tx Timestamp: 110.000s\n"
+                          "\tTx, Arbitration Lost (2), Max Retries\n",
+    # ENONET / EBUSY: the transmit block is printed, the ioctl fails, no Sequence line
+    "enonet": _HEADER,
+    # "Adapter is unconfigured, please configure it first." goes to stderr
+    "unconfigured": "",
+}
+
+
+class FakeClock:
+    """time.monotonic stand-in. Monitor.waitForAbort advances it, so loops that wait on it
+    always make progress (a frozen clock once turned a test loop into a box-killer)."""
+
+    def __init__(self, start=1000.0):
+        self._t = start
+        self._lock = threading.Lock()
+
+    def monotonic(self):
+        with self._lock:
+            return self._t
+
+    def advance(self, seconds):
+        with self._lock:
+            self._t += seconds
+
+
+class FakeKodi:
+    """Kodi 21.3 state the add-on talks to."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.infobools = {}
+        # ApplicationVolumeHandling: m_muted (internal flag, saved to guisettings, decides
+        # ToggleMute) and the audio engine's flag (IsMuted(), what JSON-RPC reports).
+        self.m_muted = False
+        self.ae_muted = False
+        self.volume = 53
+        self.messenger_running = True  # False once CApplication::Stop stopped it
+        self.notifications = []        # queued for the Monitor's thread
+        self.logs = []
+        self.builtins = []
+        self.jsonrpc_calls = []
+        self.window_props = {}
+        self.dialogs = []
+        self.pauses = 0
+        self.abort = threading.Event()
+        self.wait_calls = 0
+        self.call_guard = None         # callable(what) run before every call into Kodi
+        self.profile_dir = None
+        self.kodi_settings = {"screensaver.disableforaudio": True}
+        self.player_events = []        # Player callbacks queued for the Monitor's thread
+
+    # --- ApplicationVolumeHandling (Kodi 21.3)
+    def _announce(self):
+        self.notifications.append(("xbmc", "Application.OnVolumeChanged",
+                                   json.dumps({"muted": self.m_muted, "volume": self.volume})))
+
+    def _toggle_mute(self):  # ToggleMute(): decided by the internal flag
+        self.m_muted = not self.m_muted
+        self.ae_muted = self.m_muted
+        self._announce()
+
+    def user_toggle_mute(self):
+        """The user presses mute (remote, UC Remote, Home Assistant)."""
+        self._toggle_mute()
+
+    def restart_with_saved_mute(self):
+        """Kodi 21.3 restart after guisettings saved <mute>true</mute>: Initialize() sets the
+        audio engine from IsMuted() (false), the internal flag stays true (PR #21938)."""
+        self.m_muted = True
+        self.ae_muted = False
+
+    # --- entry points used by the fake modules
+    def jsonrpc(self, request):
+        req = json.loads(request)
+        method, params = req["method"], req.get("params", {})
+        self.jsonrpc_calls.append((method, params))
+        if self.call_guard:
+            self.call_guard(method)
+        if method == "Application.GetProperties":
+            return {"id": 1, "jsonrpc": "2.0",
+                    "result": {"volume": self.volume, "muted": self.ae_muted}}
+        if method == "Application.SetMute":
+            mute = params["mute"]
+            if (mute == "toggle" or mute != self.ae_muted) and self.messenger_running:
+                self._toggle_mute()  # ACTION_MUTE -> ToggleMute
+            return {"id": 1, "jsonrpc": "2.0", "result": self.ae_muted}
+        if method == "Application.SetVolume":
+            self.volume = int(params["volume"])  # direct call, no messenger
+            self._announce()
+            return {"id": 1, "jsonrpc": "2.0", "result": self.volume}
+        if method == "Input.ButtonEvent":
+            return {"id": 1, "jsonrpc": "2.0", "result": "OK"}
+        if method == "Settings.GetSettingValue":
+            return {"id": 1, "jsonrpc": "2.0",
+                    "result": {"value": self.kodi_settings[params["setting"]]}}
+        return {"id": 1, "jsonrpc": "2.0", "error": {"code": -32601, "message": "nope"}}
+
+    def builtin(self, command, wait=False):
+        self.builtins.append((command, wait))
+        if self.call_guard:
+            self.call_guard(command)
+        if command == "Mute" and self.messenger_running:
+            self._toggle_mute()
+
+
+class FakeTV:
+    """Answers the add-on's cec-ctl power probes. `power` is the steady state; `script` holds
+    per-probe outcomes (a CEC_OUTPUTS key or a callable returning one) used first."""
+
+    def __init__(self):
+        self.power = "on"
+        self.script = []
+        self.probes = []   # timeout_ms of every probe
+
+    def output(self, timeout_ms):
+        self.probes.append(timeout_ms)
+        outcome = self.script.pop(0) if self.script else self.power
+        if callable(outcome):
+            outcome = outcome()
+        return CEC_OUTPUTS[outcome]
+
+
+class FakeSubprocess(types.SimpleNamespace):
+    PIPE = real_subprocess.PIPE
+    DEVNULL = real_subprocess.DEVNULL
+    TimeoutExpired = real_subprocess.TimeoutExpired
+
+    def __init__(self, tv):
+        super().__init__()
+        self.tv = tv
+        self.runs = []
+        self.popens = []
+        self._inflight = 0
+        self.max_inflight = 0
+        self._lock = threading.Lock()
+
+    def run(self, cmd, **kwargs):
+        with self._lock:
+            self._inflight += 1
+            self.max_inflight = max(self.max_inflight, self._inflight)
+        try:
+            self.runs.append(list(cmd))
+            if "--give-device-power-status" in cmd:
+                timeout = int(cmd[cmd.index("--timeout") + 1])
+                return types.SimpleNamespace(stdout=self.tv.output(timeout), returncode=0)
+            return types.SimpleNamespace(stdout="", returncode=0)
+        finally:
+            with self._lock:
+                self._inflight -= 1
+
+    def Popen(self, cmd, **kwargs):  # noqa: N802 (subprocess API)
+        self.popens.append(list(cmd))
+        return types.SimpleNamespace(poll=lambda: 0)
+
+    def popen_args(self):
+        return [" ".join(cmd[3:]) for cmd in self.popens]
+
+
+class OwnedLock:
+    """threading.Lock that knows its owner, so the harness can fail calls into Kodi made
+    while the caller holds _bus_lock or _pause_lock."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.owner = None
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout)
+        if got:
+            self.owner = threading.get_ident()
+        return got
+
+    def release(self):
+        self.owner = None
+        self._lock.release()
+
+    def locked(self):
+        return self._lock.locked()
+
+    def held_by_me(self):
+        return self.owner == threading.get_ident()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def make_modules(kodi, clock):
+    xbmc = types.ModuleType("xbmc")
+    xbmc.LOGDEBUG, xbmc.LOGINFO, xbmc.LOGWARNING, xbmc.LOGERROR = (
+        LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR)
+    xbmc.log = lambda msg, level=LOGDEBUG: kodi.logs.append((level, msg))
+    xbmc.getCondVisibility = lambda cond: bool(kodi.infobools.get(cond, False))
+    xbmc.executeJSONRPC = lambda request: json.dumps(kodi.jsonrpc(request))
+    xbmc.executebuiltin = lambda command, wait=False: kodi.builtin(command, wait)
+
+    class Monitor:
+        def __init__(self):
+            pass
+
+        def abortRequested(self):  # noqa: N802
+            return kodi.abort.is_set()
+
+        def waitForAbort(self, timeout=None):  # noqa: N802
+            kodi.wait_calls += 1
+            if kodi.wait_calls > 200000:
+                raise RuntimeError("spin guard: waitForAbort called 200000 times")
+            if kodi.abort.is_set():
+                return True
+            clock.advance(timeout if timeout is not None else 1.0)
+            return kodi.abort.is_set()
+
+    class Player:
+        def __init__(self):
+            pass
+
+        def isPlayingVideo(self):  # noqa: N802
+            return bool(kodi.infobools.get("Player.HasVideo"))
+
+        def isPlaying(self):  # noqa: N802
+            return bool(kodi.infobools.get("Player.HasMedia"))
+
+        def pause(self):
+            # CVideoPlayer::Pause toggles the speed; SetSpeed fires the player callbacks.
+            kodi.pauses += 1
+            paused = not kodi.infobools.get("Player.Paused", False)
+            kodi.infobools["Player.Paused"] = paused
+            kodi.player_events.append("onPlayBackPaused" if paused else "onPlayBackResumed")
+
+    xbmc.Monitor = Monitor
+    xbmc.Player = Player
+
+    xbmcaddon = types.ModuleType("xbmcaddon")
+
+    class Addon:
+        def __init__(self, addon_id=None):
+            pass
+
+        def _get(self, key, kind):
+            if key not in kodi.settings or not isinstance(kodi.settings[key], kind) \
+                    or (kind is int and isinstance(kodi.settings[key], bool)):
+                # Kodi 21.3: XBMCAddon::WrongTypeException -> TypeError (PythonSwig template)
+                raise TypeError("Invalid setting type")
+            return kodi.settings[key]
+
+        def getSettingBool(self, key):  # noqa: N802
+            return self._get(key, bool)
+
+        def getSettingInt(self, key):  # noqa: N802
+            return self._get(key, int)
+
+        def getSettingString(self, key):  # noqa: N802
+            return self._get(key, str)
+
+        def setSettingBool(self, key, value):  # noqa: N802
+            kodi.settings[key] = bool(value)
+
+        def getAddonInfo(self, key):  # noqa: N802
+            return {"profile": "special://profile/addon_data/service.cec.power/",
+                    "name": "CEC Power Hooks", "id": "service.cec.power"}[key]
+
+        def getLocalizedString(self, string_id):  # noqa: N802
+            return "string {0}".format(string_id)
+
+    xbmcaddon.Addon = Addon
+
+    xbmcgui = types.ModuleType("xbmcgui")
+    xbmcgui.NOTIFICATION_WARNING = "warning"
+
+    class Window:
+        def __init__(self, window_id):
+            pass
+
+        def getProperty(self, key):  # noqa: N802
+            return kodi.window_props.get(key, "")
+
+        def setProperty(self, key, value):  # noqa: N802
+            kodi.window_props[key] = value
+
+    class Dialog:
+        def notification(self, *args, **kwargs):
+            kodi.dialogs.append(args)
+
+    xbmcgui.Window = Window
+    xbmcgui.Dialog = Dialog
+
+    xbmcvfs = types.ModuleType("xbmcvfs")
+    prefix = "special://profile/addon_data/service.cec.power/"
+
+    def translate_path(path):
+        if path.startswith(prefix):
+            return str(kodi.profile_dir) + "/" + path[len(prefix):]
+        return path
+
+    xbmcvfs.translatePath = translate_path
+    return {"xbmc": xbmc, "xbmcaddon": xbmcaddon, "xbmcgui": xbmcgui, "xbmcvfs": xbmcvfs}
+
+
+def cec_msg(initiator, destination, opcode, *operands):
+    """A struct cec_msg buffer as CEC_RECEIVE fills it (len @16, msg @32)."""
+    buf = bytearray(56)
+    data = bytes([(initiator << 4) | destination, opcode] + list(operands))
+    struct.pack_into("=I", buf, 16, len(data))
+    buf[32:32 + len(data)] = data
+    return buf
+
+
+class Env:
+    """One test's world: fake Kodi, clock, TV, cec-ctl and a fresh copy of service.py."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.clock = FakeClock()
+        self.kodi = FakeKodi(self.clock)
+        self.kodi.profile_dir = tmp_path / "profile"
+        self.tv = FakeTV()
+        self.sub = FakeSubprocess(self.tv)
+        for name, module in make_modules(self.kodi, self.clock).items():
+            monkeypatch.setitem(sys.modules, name, module)
+        spec = importlib.util.spec_from_file_location("cec_service_under_test", SERVICE_PY)
+        self.svc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.svc)
+        self.svc.time = types.SimpleNamespace(monotonic=self.clock.monotonic)
+        self.svc.subprocess = self.sub
+        self.monkeypatch = monkeypatch
+        self.mon = None
+        self.player = None
+        self.violations = []
+        self._in_follower = threading.local()
+
+    # --- building the monitor
+    def marker_path(self):
+        return self.kodi.profile_dir / "tv_off_muted"
+
+    def write_marker(self, content="held\n"):
+        self.kodi.profile_dir.mkdir(parents=True, exist_ok=True)
+        self.marker_path().write_text(content)
+
+    def marker(self):
+        return self.marker_path().read_text() if self.marker_path().exists() else None
+
+    def start(self, follower=True, **settings):
+        """Create the monitor without its threads; by default the follower counts as running
+        (exclusive) with the adapter configured, and the TV's power is still unknown."""
+        self.kodi.settings.update(settings)
+        cls = self.svc.CECMonitor
+        self.monkeypatch.setattr(cls, "_start_follower", lambda self_: None)
+        self.monkeypatch.setattr(cls, "_start_power_watch", lambda self_: None)
+        mon = cls()
+        mon._bus_lock = OwnedLock()
+        mon._pause_lock = OwnedLock()
+        if follower:
+            mon._follower_mode = self.svc._CEC_MODE_EXCL
+            mon._adapter_ready.set()
+        self.mon = mon
+        self.player = self.svc.CECPlayer(mon)
+
+        def guard(what):
+            # Recorded (the add-on's own try/except blocks would swallow an exception) and
+            # asserted empty when the test ends.
+            problem = None
+            if mon._bus_lock.held_by_me():
+                problem = "called Kodi ({0}) under _bus_lock".format(what)
+            elif mon._pause_lock.held_by_me():
+                problem = "called Kodi ({0}) under _pause_lock".format(what)
+            elif what in ("Mute", "Application.SetMute") \
+                    and getattr(self._in_follower, "active", False):
+                problem = "mute change on the CEC follower thread: " + what
+            if problem:
+                self.violations.append(problem)
+                raise AssertionError(problem)
+
+        self.kodi.call_guard = guard
+        return mon
+
+    # --- driving it
+    def deliver(self):
+        """Run queued Kodi notifications and player callbacks on 'the main thread'."""
+        while self.kodi.notifications or self.kodi.player_events:
+            queued, self.kodi.notifications = self.kodi.notifications, []
+            for sender, method, data in queued:
+                self.mon.onNotification(sender, method, data)
+            events, self.kodi.player_events = self.kodi.player_events, []
+            for event in events:
+                handler = getattr(self.player, event, None)
+                if handler is not None:
+                    handler()
+
+    def step(self, seconds=1.0):
+        """One watchdog pass after `seconds`, as _power_watch_loop would run it."""
+        self.clock.advance(seconds)
+        self.deliver()
+        kicked = self.mon._watch_kick.is_set()
+        if kicked:
+            self.mon._watch_kick.clear()
+        self.mon._power_watch_pass(kicked)
+        self.deliver()
+
+    def run(self, seconds, step=1.0):
+        elapsed = 0.0
+        while elapsed < seconds - 1e-9:
+            self.step(step)
+            elapsed += step
+
+    def bus(self, initiator, destination, opcode, *operands):
+        """A message arriving on the CEC follower thread."""
+        self._in_follower.active = True
+        try:
+            self.mon._handle_cec_msg(cec_msg(initiator, destination, opcode, *operands))
+        finally:
+            self._in_follower.active = False
+
+    def tv_on_routing(self):
+        """What this TV sends when turned on with its remote: Routing Change + Set Stream Path
+        to Kodi (1.0.0.0)."""
+        self.tv.power = "on"
+        self.bus(0, 15, 0x80, 0x00, 0x00, 0x10, 0x00)
+        self.bus(0, 15, 0x86, 0x10, 0x00)
+
+    def tv_on_after_wake(self):
+        """After our wake: <Active Source> 0.0.0.0 from the TV, then the route to Kodi."""
+        self.tv.power = "on"
+        self.bus(0, 15, 0x82, 0x00, 0x00)
+        self.bus(0, 15, 0x80, 0x00, 0x00, 0x10, 0x00)
+
+    # --- player state (Kodi infobools: Player.HasAudio = audio-only playback)
+    def play_video(self, paused=False):
+        self.kodi.infobools.update({"Player.HasMedia": True, "Player.HasVideo": True,
+                                    "Player.HasAudio": False, "Player.Paused": paused})
+
+    def play_music(self, paused=False):
+        self.kodi.infobools.update({"Player.HasMedia": True, "Player.HasVideo": False,
+                                    "Player.HasAudio": True, "Player.Paused": paused})
+
+    def stop_playback(self):
+        for key in ("Player.HasMedia", "Player.HasVideo", "Player.HasAudio", "Player.Paused"):
+            self.kodi.infobools[key] = False
+
+    # --- reading results
+    def mute_builtins(self):
+        return sum(1 for command, _ in self.kodi.builtins if command == "Mute")
+
+    def log_text(self):
+        return "\n".join(msg for _, msg in self.kodi.logs)
+
+    def tv_power(self):
+        return self.mon._tv_power
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    world = Env(tmp_path, monkeypatch)
+    yield world
+    assert world.violations == [], world.violations
+    world.kodi.abort.set()
+    if world.mon is not None:
+        world.mon._power_watch_stop.set()
+        world.mon._follower_stop.set()
+        world.mon._standby_cancel.set()
+        world.mon._probe_stop.set()
+        with world.mon._pause_lock:
+            if world.mon._pause_timer is not None:
+                world.mon._pause_timer.cancel()
+        thread = world.mon._wake_thread
+        if thread is not None:
+            thread.join(timeout=2)

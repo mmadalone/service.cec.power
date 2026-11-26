@@ -17,11 +17,11 @@ msgstr ""
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
 msgctxt "Addon Summary"
-msgid "CEC for Kodi on Pi5: TV remote control, smart TV standby, pause on input switch, speaker wake"
+msgid "CEC for Kodi on Pi5: TV remote control, smart TV standby, pause and mute when the TV is off, speaker wake"
 msgstr ""
 
 msgctxt "Addon Description"
-msgid "The sole HDMI-CEC stack for Kodi on Pi5 / Kodi 21 (switch off Kodi's own CEC Adapter peripheral, both entries on a Pi 5). Passes the TV remote's keys to Kodi as remote buttons, sends the TV to standby only when Kodi is the confirmed active source, wakes/switches to Kodi on screensaver dismiss, pauses playback when the TV switches input or turns off, and can boost the volume to wake external speakers. Supports a runtime gaming-mode override (toggle via keymap or kodi-send)."
+msgid "The sole HDMI-CEC stack for Kodi on Pi5 / Kodi 21 (switch off Kodi's own CEC Adapter peripheral, both entries on a Pi 5). Passes the TV remote's keys to Kodi as remote buttons, sends the TV to standby only when Kodi is the confirmed active source, wakes/switches to Kodi on screensaver dismiss, pauses playback when the TV switches input or turns off, mutes Kodi while the TV is off (for sound that goes to speakers, not through the TV; music can stay audible), and can boost the volume to wake external speakers. Supports a runtime gaming-mode override (toggle via keymap or kodi-send)."
 msgstr ""
 
 #. category label
@@ -94,6 +94,20 @@ msgstr ""
 
 msgctxt "#30055"
 msgid "Pause playback when the TV is turned off"
+msgstr ""
+
+#. group: Mute while the TV is off. For setups where Kodi's sound goes to speakers
+#. (DAC, USB audio) rather than through the TV, so Kodi stays audible with the TV off.
+msgctxt "#30080"
+msgid "Mute while the TV is off"
+msgstr ""
+
+msgctxt "#30081"
+msgid "Mute Kodi while the TV is off (menu sounds, pop-ups, videos)"
+msgstr ""
+
+msgctxt "#30082"
+msgid "Keep music playing out loud while the TV is off (and don't turn the TV on for it)"
 msgstr ""
 
 #. group: TV remote. Arrows, OK and Back always go to Kodi while the master toggle is on;

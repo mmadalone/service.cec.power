@@ -7,6 +7,83 @@ peripheral must be **disabled** (Settings → System → Input → Peripherals; 
 Since 0.7.0 the add-on itself passes the TV remote's keys to Kodi (the UC Remote 3 uses
 JSON-RPC, unaffected).
 
+## Status: v0.8.0 — mute Kodi while the TV is off (2026-11-26)
+
+Offline harness in `tests/` (145 checks; 27 planted bugs, each caught); an adversarial review
+of the first draft (4 lenses + verifiers) found 17 issues, all fixed below; on-device
+verification pending.
+
+Why: Kodi's sound goes to the HiFiBerry DAC + speakers, not through the TV, so with the TV
+off menu clicks and pop-up sounds still came out of the speakers. 0.7.0 only noticed the TV
+being off while a video played on Kodi's input.
+
+- **Mute while the TV is off** (`mute_on_tv_off`, default on): Kodi is muted within ~10–13 s
+  of the TV going off while idle/paused, together with the pause (~2–3 s) during a video, and
+  unmuted at the TV's first CEC message when it comes back.
+- **Music stays audible** (`mute_keep_music`, default on): audio-only playback (library,
+  AirPlay, UPnP/Music Assistant, radio) is not muted; Kodi re-mutes 10 s after it ends (at
+  once if a video follows). With the TV off, music that closes the screensaver (or is
+  resumed) no longer turns the TV on. Kodi closes the screensaver as soon as playback is asked
+  for, before a plugin/stream has opened: then the wake waits until it is known to be music or
+  video (at most 15 s; a plain key press still wakes at once). This relies on Kodi's "disable
+  screensaver for audio" (default on); with it off, closing the screensaver wakes the TV as
+  before.
+- **Only undoes its own mute**: mutes only an unmuted Kodi; if anyone unmutes while the TV is
+  off — also a mute you had set yourself — that wins until the TV has been on again (also
+  across a Kodi restart while the TV stays off); a mute you set is never undone. A failed
+  unmute is retried every 10 s while the add-on still holds the mute.
+- **TV power is now tracked as its own state** (`_tv_power`, separate from `_displayed_pa`):
+  - TV-on is event-driven — any <Active Source>, <Routing Change>, <Set Stream Path>, remote
+    key or power report "on" from logical address 0 (never its <Give Device Power Status>
+    polls, which it also sends in standby).
+  - TV-off needs probing, still from the one watchdog thread: 1 s while something audible is
+    at stake (500 ms first wait, 1000 ms confirm), 10 s idle, while off +3 s/+10 s re-checks
+    then 30 s. Probes on request: start-up, playback start/resume or screensaver close while
+    believed off, 5 s after our own standby, other TV messages while believed off.
+  - Probe result is three-state (`cec-ctl -s`, parsed from the status line): on (0x00, 0x02
+    "to-on"), off (0x01, 0x03, "Tx, OK … Rx, Timeout", "Not Acknowledged … Max Retries"),
+    unknown (everything else — never acted on).
+  - "Off" verdict = two silent probes, rejected if the TV sent anything since the first probe
+    started (incl. a late power report the kernel hands to the follower), a key in the last
+    3 s, our own wake in the last 8 s (TV boot, measured 1.1–5.8 s), or an input change
+    meanwhile — all in one `_bus_lock` section (fixes the 2026-11-21 21:00:02 overwrite).
+- **Mute primitive**: Kodi's `Mute` builtin (`executebuiltin("Mute", True)`) behind a read of
+  the real state before and after. JSON-RPC `Application.SetMute` is a GUI action: during an
+  AirPlay session Kodi forwards it to the phone/Mac as a DACP "mutetoggle"
+  (AirTunesServer.cpp), and it keeps the volume bar on screen. Speaker wake uses the same call.
+- **Restarts**: Kodi saves the mute to guisettings.xml before add-ons are told to stop
+  (Application.cpp: settings save L2129, services stop L2186), so an unmute on Kodi quit can't
+  work. A marker file `addon_data/service.cec.power/tv_off_muted` ("held" before muting,
+  "released" when given back, plus "override" while you unmuted during a TV-off period) lets
+  the next start fix it; only a "held" marker makes a muted Kodi count as the add-on's. Kodi 21 bug (PR #21938): a saved mute is restored only into the
+  internal flag, so Kodi starts audible but "muted" inside and its next mute toggle only clears
+  that flag. Start-up check with the marker: TV off → mute (2nd toggle if needed); TV on →
+  toggle, and toggle back if that muted (ends audible, mute key works); Kodi already muted →
+  adopt (TV off) or leave it to the user (TV on).
+- **Stopping the add-on** (disable/update) gives a held mute back; on Kodi quit (System.OnQuit)
+  it leaves it for the next start. Shutdown now signals every thread first and joins against
+  one ~4 s deadline (Kodi allows 5 s); a watchdog pass that outlives it can no longer mute or
+  pause.
+- **Mute builtin and Python's lock**: `executebuiltin(..., True)` holds the Python GIL (shared
+  by all add-ons) while Kodi's GUI thread runs it (no DelayedCallGuard in Kodi 21's binding).
+  So it is used rarely, never on the CEC follower thread (a held speaker-wake key now starts
+  the boost on its own thread) and not after System.OnQuit.
+- **Also**: One-Touch-Play on resume also when the TV is known off (after our own standby the
+  model still said "Kodi shown"); "Verbose log output" now shows its lines (Kodi drops LOGDEBUG
+  unless its own debug log is on); routing logs name the old address and non-TV initiators.
+
+Behaviour changes for existing features: transmit errors no longer pause; "to-on" counts as on;
+TV-off pause ~0.5 s later (1000 ms confirm) and not within 8 s of our wake; ~1.5 % CEC bus load
+when idle with mute on (1 probe/10 s).
+
+**Correction to 0.7.0**: "Restored on Kodi exit too" (speaker wake) is not true in Kodi 21: when
+Kodi itself quits, its settings are saved before the add-on is told to stop, so a boost cut short
+by quitting Kodi is saved at 100 %. Not fixed (a quit inside the 3 s boost window).
+
+Known limits: a mute you set while the add-on's mute is already active can't be seen (Kodi
+sends no event when nothing changes) and is released when the TV comes back; a TV that drops
+its HDMI hotplug line (mains off / unplugged) reads "unknown", so Kodi is not muted.
+
 ## Status: v0.7.0 — TV remote passthrough + speaker wake (2026-10-18)
 
 Offline harness (stubbed Kodi/cec-ctl, 34 checks) passes; on-device verification pending.
@@ -21,7 +98,8 @@ Offline harness (stubbed Kodi/cec-ctl, 34 checks) passes; on-device verification
   that key's normal action, ~0.7 s later), or `RunScript(service.cec.power, speakers=wake)`,
   or JSON-RPC `JSONRPC.NotifyAll` sender `service.cec.power` message `speakers_wake` →
   Kodi volume 100% (unmuted) for N s (default 3), then the old volume — unless it was
-  changed during the boost — and the old mute state. Restored on Kodi exit too.
+  changed during the boost — and the old mute state. Restored when the add-on stops (but see
+  the 0.8.0 correction: not when Kodi itself quits mid-boost).
 - **Answers the TV**: `<Report Power Status: on>` to `<Give Device Power Status>`, and
   `<Active Source>` when the TV routes to Kodi (`<Set Stream Path>` / `<Routing Change>`).
   Without these the TV does not forward its remote keys (verified, see quirks 7-8).
@@ -84,7 +162,13 @@ Working & confirmed live:
    immediate second probe to reject a bus glitch) ⇒ off ⇒ pause. The source menu can't trip
    it because the menu still reports `on`.
 6. On power-on it broadcasts `SET_STREAM_PATH`/`ROUTING_CHANGE → 1.0.0.0` (reliable
-   resume-on-return signal).
+   resume-on-return signal). Measured 2026-11 (kodi.log): after the add-on's `<Image View On>`
+   it first sends `<Active Source> 0.0.0.0` 1.1–1.3 s later, then `<Routing Change>` to Kodi
+   0.4–0.7 s after that — or only a `<Routing Change>` 3.6–5.8 s later when it was last on its
+   own source; powered on with its remote it sends `<Routing Change>` + `<Set Stream Path>`
+   without the Active Source. While booting it doesn't answer power queries (the false TV-off
+   pause of 2026-11-21 21:00:02). It also sends `<Active Source> 0.0.0.0` when you switch to its
+   own apps/home screen. It keeps HDMI hotplug high in standby (the adapter stays configured).
 
 ### Remote-control findings (Philips 40PFS6009/12, Titan OS, captured 2026-10-18)
 
@@ -109,6 +193,8 @@ Working & confirmed live:
     pairs — first ~0.55 s after the press, then every ~0.18 s. No stuck-key bug (libCEC's
     Philips handler works around older Philips TVs that repeat presses without releases).
 11. Holding a key floods the bus, delaying the TV's power-status replies to ~0.7 s.
+12. A reply that arrives after cec-ctl stopped waiting is not lost: the kernel hands it to the
+    exclusive follower, which (since 0.8.0) counts it as "TV on".
 
 ### Stack findings (2026-10-18)
 
@@ -128,6 +214,11 @@ Working & confirmed live:
   immediate re-probe ⇒ ~2s. To cut probe chatter at the cost of speed, raise the tick.
   (This is the chattiest path: ~1 power query/sec while a video actively plays on Kodi;
   nothing when paused/idle/stopped/on another input.)
+- Mute while the TV is off (0.8.0): `_TV_IDLE_PROBE_S` (10 s, idle with mute on — the mute
+  latency; ~1.5 % of the CEC bus), `_TV_OFF_PROBE_S` (30 s safety net while off; TV-on is
+  event-driven), `_TV_OFF_RECHECK_S` (3, 10 s after an "off" verdict), `_TV_CONFIRM_TIMEOUT_MS`
+  (1000 ms: confirm probe and slow-path probes), `_TV_WAKE_GRACE_S` (8 s no "off" after our
+  wake), `_MUSIC_SETTLE_S` (10 s re-mute after music ends), `_SHUTDOWN_BUDGET_S` (4 s).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -151,6 +242,11 @@ Working & confirmed live:
   active source on routing); exclusive follower + libCEC conflict detection; adapter config
   `--osd-name Kodi --no-rc-passthrough` + CEC 2.0 RC-profile flags; no false TV-off pause
   while a key is held.
+- **0.8.0** — mute Kodi while the TV is off (music optional, never undoes the user's mute);
+  TV power as its own event-driven state; three-state power probe; guarded "off" verdict
+  (no false off while booting / when the TV talked meanwhile); Mute builtin with read-verify
+  instead of JSON-RPC SetMute (AirPlay DACP); restart marker + Kodi 21 startup-mute fix;
+  mute given back on add-on stop; shutdown within Kodi's 5 s; offline test harness `tests/`.
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 

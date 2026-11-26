@@ -2,6 +2,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import select
 import struct
 import subprocess
@@ -11,6 +12,7 @@ import time
 import xbmc
 import xbmcaddon
 import xbmcgui
+import xbmcvfs
 
 
 CEC_CTL = "/usr/bin/cec-ctl"
@@ -49,6 +51,19 @@ OP_SET_STREAM_PATH = 0x86
 OP_USER_CONTROL_PRESSED = 0x44
 OP_USER_CONTROL_RELEASED = 0x45
 OP_GIVE_DEVICE_POWER_STATUS = 0x8F
+OP_REPORT_POWER_STATUS = 0x90
+
+# Messages the TV (logical address 0) only sends while it is on: switching inputs (also
+# right after power-on: <Active Source> 0.0.0.0 and/or <Routing Change>/<Set Stream Path>)
+# and forwarding remote keys. Its <Give Device Power Status> polls are NOT on the list: it
+# keeps polling the Pi in standby (CHANGELOG quirk 3).
+_TV_ON_OPCODES = {
+    OP_ACTIVE_SOURCE: "ACTIVE_SOURCE",
+    OP_ROUTING_CHANGE: "ROUTING_CHANGE",
+    OP_SET_STREAM_PATH: "SET_STREAM_PATH",
+    OP_USER_CONTROL_PRESSED: "remote key",
+    OP_USER_CONTROL_RELEASED: "remote key",
+}
 
 _LA_TV = 0
 _LA_BROADCAST = 0xF
@@ -59,18 +74,47 @@ _DISPLAY_OFF = "off"  # sentinel for _displayed_pa: TV is in standby (not showin
 _PROBE_BUDGET_S = 2.0
 _PROBE_POLL_S = 0.25
 
-# TV power liveness watchdog. This TV reports power-status "on" whenever its panel is on
-# — INCLUDING while its source menu is open — and gives no power-status reply only when
-# actually off (standby), even though it still ACKs and keeps polling the Pi. So a single
-# missing reply already means off; we just confirm with an immediate second probe to
-# reject a rare one-off bus glitch, then pause. (It keeps polling in standby, so its
-# spontaneous chatter is not a usable "on" signal — we must ask explicitly.)
-_TV_WATCH_TICK_S = 1        # power-probe cadence while a video plays on Kodi
-_TV_REPLY_TIMEOUT_MS = 500  # wait this long for the TV's power-status reply (cec-ctl default 1000)
-# A remote key the TV forwards proves it is on. Holding a key floods the bus with key
-# repeats, which delays the TV's power-status reply past _TV_REPLY_TIMEOUT_MS, so the
-# watchdog trusts a recent key instead of the probe.
+# TV power watchdog. This TV reports power-status "on" whenever its panel is on — INCLUDING
+# while its source menu is open — and gives no power-status reply only when actually off
+# (standby), even though it still ACKs and keeps polling the Pi. It sends nothing when it
+# turns off, so "off" can only be found by asking; "on" also arrives by itself (see
+# _TV_ON_OPCODES). Two missing replies in a row (the second with the full CEC response time)
+# make an "off" verdict, unless the TV showed signs of life meanwhile. Only the watchdog
+# thread probes: the kernel hands a reply to the first waiter, so two probes in flight could
+# steal each other's answer and read as a false "off".
+_TV_WATCH_TICK_S = 1          # watchdog pass; probe cadence while something audible is at stake
+_TV_REPLY_TIMEOUT_MS = 500    # first probe on the 1 s path (cec-ctl default 1000)
+_TV_CONFIRM_TIMEOUT_MS = 1000 # confirm probe and slow-path probes: CEC's maximum response time
+_TV_IDLE_PROBE_S = 10         # mute on, TV on or unknown, nothing audible at stake
+_TV_OFF_PROBE_S = 30          # mute on, TV believed off: safety net (TV-on is event-driven)
+_TV_OFF_RECHECK_S = (3, 10)   # extra checks after an "off" verdict, to undo a false one fast
+_UNKNOWN_STREAK_MAX = 5       # inconclusive probes in a row before slowing to the idle cadence
+# A message from the TV proves it is on. Holding a key floods the bus with key repeats, which
+# delays the TV's power-status reply past _TV_REPLY_TIMEOUT_MS, so the watchdog trusts recent
+# TV traffic instead of the probe.
 _TV_KEY_ALIVE_S = 3
+# After we send <Image View On> the TV needs 1.1-5.8 s (measured) before it answers again, so
+# no "off" verdict this long after our own wake.
+_TV_WAKE_GRACE_S = 8
+_STANDBY_CONFIRM_S = 5        # after our own <Standby>, check that the TV went off
+
+# Mute while the TV is off: Kodi's audio goes to the DAC + speakers, not through the TV.
+_MUSIC_SETTLE_S = 10          # re-mute this long after audio-only playback ends (track gaps)
+_MUTE_RETRY_S = 10            # wait after a mute change that did not take
+_WAKE_DEFER_MAX_S = 15        # screensaver closed while something opens: wake by then at most
+_STARTUP_CHECK_MIN_S = 3      # first-start mute check: not before Kodi's main loop runs ...
+_STARTUP_CHECK_MAX_S = 30     # ... and at the latest this long after start
+_SHUTDOWN_BUDGET_S = 4.0      # Kodi gives a stopping service 5 s
+# In the add-on's profile folder: "held" (this add-on's mute is on) or "released", plus
+# "override" while the user unmuted during the current TV-off period. Kodi may have saved this
+# add-on's mute at any time (guisettings.xml), so the next start reads it (_startup_mute_check).
+_MUTE_MARKER = "tv_off_muted"
+
+# cec-ctl -s --give-device-power-status output (v4l-utils 1.30.1): a reply prints
+# "<TAB>pwr-state: on (0x00)"; a TV that ACKs but stays silent prints "Tx, OK, Rx, Timeout";
+# nobody at address 0 prints "Tx, Not Acknowledged". Every real transmit prints "Sequence:".
+_PWR_STATE_RE = re.compile(r"pwr-state:\s*\S+\s*\(0x([0-9a-fA-F]{2})\)")
+_RESPONSE_TIME_RE = re.compile(r"Approximate response time:\s*(\d+)\s*ms")
 
 _ADDON_ID = "service.cec.power"
 _OSD_NAME = "Kodi"
@@ -149,6 +193,54 @@ def _format_pa(pa):
                             (pa >> 4) & 0xF, pa & 0xF)
 
 
+def _classify_power_reply(out):
+    """Read a 'cec-ctl -s --give-device-power-status' printout.
+
+    True  = on, or coming on (0x00 on, 0x02 standby->on).
+    False = off: standby or going there (0x01, 0x03), no reply although the TV ACKed (this
+            TV is silent in standby), or nothing acknowledged at address 0.
+    None  = unknown: the transmit never happened (no 'Sequence:' line: adapter unconfigured,
+            hotplug low, queue full) or failed some other way. Never acted on.
+    """
+    if not out or "Sequence:" not in out:
+        return None
+    match = _PWR_STATE_RE.search(out)
+    if match:
+        value = int(match.group(1), 16)
+        if value in (0x00, 0x02):
+            return True
+        if value in (0x01, 0x03):
+            return False
+        return None
+    # Status line (cec-info.cpp cec_status2s): "Tx, OK[, <retry flags>], Rx, Timeout" when
+    # the TV took the message but sent no reply; "Tx, Not Acknowledged (n), Max Retries" when
+    # nothing answered at address 0. Anything else (Feature Abort, Aborted, errors): unknown.
+    if "Tx, OK" in out:
+        return False if "Rx, Timeout" in out else None
+    if "Not Acknowledged" in out and "Max Retries" in out:
+        return False
+    return None
+
+
+def _power_name(state):
+    return {None: "unknown", True: "on", False: "off"}[state]
+
+
+def _setting_bool(addon, setting_id, default):
+    """getSettingBool for a setting added in this version. Kodi raises 'Invalid setting type'
+    (RuntimeError) for an id its loaded settings definition doesn't know yet, i.e. until Kodi
+    reloads the add-on's settings.xml."""
+    try:
+        return addon.getSettingBool(setting_id)
+    except (RuntimeError, TypeError):
+        return default
+
+
+def _join(thread, deadline):
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
 class CECMonitor(xbmc.Monitor):
     def __init__(self):
         super().__init__()
@@ -188,13 +280,38 @@ class CECMonitor(xbmc.Monitor):
         self._acted_pa = None
         self._we_paused = False
 
-        # TV power liveness watchdog state.
+        # TV power watchdog: the only thread that probes the TV's power and that changes the
+        # mute for the TV state. _watch_kick wakes it early (TV evidence, playback, settings,
+        # volume changes).
         self._power_watch_thread = None
         self._power_watch_stop = threading.Event()
+        self._watch_kick = threading.Event()
 
-        # TV remote passthrough state. _tv_key_at (monotonic, under _bus_lock) is the
-        # last key the TV forwarded; the hold fields track the speaker-wake key.
-        self._tv_key_at = None
+        # TV power, kept apart from _displayed_pa (which input the TV shows). Under _bus_lock:
+        # _tv_power None = unknown / True / False; _tv_on_epoch counts transitions into "on";
+        # _tv_alive_at = last message proving the TV is on (key, routing, power report);
+        # _wake_sent_at = our last <Image View On>; _probe_reqs = requested probe times.
+        self._tv_power = None
+        self._tv_on_epoch = 0
+        self._tv_alive_at = None
+        self._wake_sent_at = None
+        self._probe_reqs = []           # requested probe times (monotonic), earliest first
+        self._wake_pending_since = None # screensaver closed while something was opening
+        self._last_tv_probe_req = None  # follower thread: rate-limits probe requests
+
+        # Watchdog-thread-only scheduling and playback state.
+        self._last_probe_at = None
+        self._off_rechecks = []
+        self._unknown_streak = 0
+        self._music_seen_at = None
+        self._last_mute_desired = None
+
+        # Follower state the watchdog reads: probes wait until the adapter is configured;
+        # _follower_mode is None while the follower (re)starts, else the CEC mode it holds.
+        self._adapter_ready = threading.Event()
+        self._follower_mode = None
+
+        # TV remote passthrough state: the hold fields track the speaker-wake key.
         self._remote_lock = threading.Lock()
         self._hold_start = None
         self._hold_last = None
@@ -202,11 +319,25 @@ class CECMonitor(xbmc.Monitor):
         self._tap_timer = None
         self._busy_warned = False
 
-        # Speaker-wake boost state (under _wake_lock).
+        # Speaker-wake boost and mute-while-TV-off state. _wake_lock is the single lock for
+        # every mute/volume change this add-on makes. Lock order: never take _bus_lock while
+        # holding _wake_lock or the other way round (no nested locks anywhere).
         self._wake_lock = threading.Lock()
         self._wake_thread = None
         self._wake_until = None
         self._wake_prior = None  # (volume, muted) from before the boost
+        self._mute_owned = False           # this add-on muted Kodi and still holds that mute
+        self._mute_override_epoch = None   # someone unmuted during this TV-off period
+        self._seen_muted = None            # Kodi's mute at the last check (None = don't compare)
+        self._mute_retry_after = 0.0
+        self._quitting = False             # System.OnQuit seen: Kodi has saved its settings
+        self._stopping = False             # shutdown() started: no new mute or pause actions
+        self._started_at = time.monotonic()
+        self._profile_dir = xbmcvfs.translatePath(
+            xbmcaddon.Addon().getAddonInfo("profile"))
+        # What the previous session left: Kodi may have saved this add-on's mute.
+        self._marker_state = self._read_marker()  # None (no file) / (held, override)
+        self._mute_startup_pending = self._marker_state is not None
 
         self._home_window = xbmcgui.Window(_HOME_WINDOW_ID)
         self._read_settings()
@@ -230,6 +361,8 @@ class CECMonitor(xbmc.Monitor):
         self.input_switch_debounce_ms = addon.getSettingInt("input_switch_debounce_ms")
         self.switch_source_on_resume = addon.getSettingBool("switch_source_on_resume")
         self.pause_on_tv_off = addon.getSettingBool("pause_on_tv_off")
+        self.mute_on_tv_off = _setting_bool(addon, "mute_on_tv_off", True)
+        self.mute_keep_music = _setting_bool(addon, "mute_keep_music", True)
         self.remote_enabled = addon.getSettingBool("remote_enabled")
         self.remote_groups = frozenset(g for g in _REMOTE_GROUPS if addon.getSettingBool(g))
         self.speaker_wake_code = _WAKE_KEYS.get(addon.getSettingInt("speaker_wake_key"))
@@ -255,10 +388,13 @@ class CECMonitor(xbmc.Monitor):
                 self.phys_addr, gaming_setting),
             force=True,
         )
-        self._log("settings: remote={0} groups={1} wake_key={2} wake_s={3}".format(
-            self.remote_enabled, ",".join(sorted(self.remote_groups)) or "none",
-            "0x{0:02x}".format(self.speaker_wake_code) if self.speaker_wake_code else "off",
-            self.speaker_wake_seconds), force=True)
+        self._log("settings: remote={0} groups={1} wake_key={2} wake_s={3} mute_tv_off={4} "
+                  "keep_music={5}".format(
+                      self.remote_enabled, ",".join(sorted(self.remote_groups)) or "none",
+                      "0x{0:02x}".format(self.speaker_wake_code)
+                      if self.speaker_wake_code else "off",
+                      self.speaker_wake_seconds, self.mute_on_tv_off, self.mute_keep_music),
+                  force=True)
 
     def _read_gaming_property(self):
         return self._home_window.getProperty(_GAMING_MODE_PROPERTY) == "1"
@@ -267,8 +403,12 @@ class CECMonitor(xbmc.Monitor):
         self._home_window.setProperty(_GAMING_MODE_PROPERTY, "1" if on else "")
 
     def _log(self, msg, level=xbmc.LOGINFO, force=False):
-        if force or self.debug or level >= xbmc.LOGINFO:
-            xbmc.log("[service.cec.power] " + msg, level)
+        if level < xbmc.LOGINFO and not force:
+            if not self.debug:
+                return
+            # "Verbose log output": Kodi drops LOGDEBUG lines unless its own debug log is on.
+            level = xbmc.LOGINFO
+        xbmc.log("[service.cec.power] " + msg, level)
 
     # --------------------------------------------------------------- transmit/fire
     def _reap(self):
@@ -298,6 +438,7 @@ class CECMonitor(xbmc.Monitor):
         self._read_settings()
         if not self.standby_enabled:
             self._cancel_standby_timer()
+        self._kick_watch()  # the mute settings may have changed
 
     # ------------------------------------------------------- active-source tracking
     def _update_displayed(self, pa_str, source, from_bus):
@@ -319,9 +460,13 @@ class CECMonitor(xbmc.Monitor):
             if from_bus:
                 self._bus_pa_at = now
         if prev != pa_str:
-            self._log("bus: {0} -> active source = {1} (was {2})".format(
-                source, pa_str, prev or 'none'), force=True)
-            self._schedule_pause_eval(pa_str)
+            self._on_display_changed(prev, pa_str, source)
+
+    def _on_display_changed(self, prev, pa_str, source):
+        """After a change of _displayed_pa (call without _bus_lock held)."""
+        self._log("bus: {0} -> active source = {1} (was {2})".format(
+            source, pa_str, prev or 'none'), force=True)
+        self._schedule_pause_eval(pa_str)
 
     # ----------------------------------------------------------- CEC follower reader
     def _start_follower(self):
@@ -332,13 +477,48 @@ class CECMonitor(xbmc.Monitor):
             target=self._follower_supervisor, daemon=True)
         self._follower_thread.start()
 
-    def _stop_follower(self):
-        self._follower_stop.set()
-        thread = self._follower_thread
-        self._follower_thread = None
-        if thread is not None and thread.is_alive() \
-                and thread is not threading.current_thread():
-            thread.join(timeout=3)
+    # ------------------------------------------------------------- TV power state
+    def _set_tv_power(self, on, why, alive=False):
+        """Record the TV's power (True/False). alive=True: a message from the TV itself, which
+        also vetoes "off" verdicts for _TV_KEY_ALIVE_S. Takes only _bus_lock; logs and wakes
+        the watchdog after releasing it."""
+        now = time.monotonic()
+        with self._bus_lock:
+            if alive:
+                self._tv_alive_at = now
+            prev = self._tv_power
+            if prev is on:
+                return
+            self._tv_power = on
+            if on:
+                self._tv_on_epoch += 1
+        self._log("TV power: {0} -> {1} ({2})".format(_power_name(prev), _power_name(on), why),
+                  force=True)
+        self._kick_watch()
+
+    def _tv_alive_recent(self, now):
+        with self._bus_lock:
+            at = self._tv_alive_at
+        return at is not None and now - at < _TV_KEY_ALIVE_S
+
+    def _mark_wake_sent(self):
+        """Call right before sending <Image View On>: the TV is booting for a few seconds and
+        does not answer power queries yet."""
+        with self._bus_lock:
+            self._wake_sent_at = time.monotonic()
+
+    def _request_probe(self, delay=0.0):
+        """Ask the watchdog for a power probe (now, or after `delay` s). Each request is kept
+        until a probe starts at or after its time, so none are lost or merged away."""
+        due = time.monotonic() + delay
+        with self._bus_lock:
+            if len(self._probe_reqs) < 16:
+                self._probe_reqs.append(due)
+                self._probe_reqs.sort()
+        self._kick_watch()
+
+    def _kick_watch(self):
+        self._watch_kick.set()
 
     # --------------------------------------------------------- TV power watchdog
     def _start_power_watch(self):
@@ -348,75 +528,192 @@ class CECMonitor(xbmc.Monitor):
         self._power_watch_thread = threading.Thread(
             target=self._power_watch_loop, daemon=True)
         self._power_watch_thread.start()
-        self._log("TV power watchdog started (pause_on_tv_off={0})".format(
-            self.pause_on_tv_off), force=True)
-
-    def _stop_power_watch(self):
-        self._power_watch_stop.set()
-        thread = self._power_watch_thread
-        self._power_watch_thread = None
-        if thread is not None and thread.is_alive() \
-                and thread is not threading.current_thread():
-            thread.join(timeout=3)
+        self._log("TV power watchdog started (pause_on_tv_off={0}, mute_on_tv_off={1})".format(
+            self.pause_on_tv_off, self.mute_on_tv_off), force=True)
 
     def _power_watch_loop(self):
-        # Lightweight: wakes every _TV_WATCH_TICK_S, does cheap in-process checks, and
-        # only touches the CEC bus when a playing TV has gone unexpectedly quiet.
+        # One pass a second, or at once when kicked. A pass is cheap in-process checks; the
+        # CEC bus is only touched when a probe is due.
         while not self._power_watch_stop.is_set():
-            if self.waitForAbort(_TV_WATCH_TICK_S):
-                return
-            if self._power_watch_stop.is_set():
+            kicked = self._watch_kick.wait(_TV_WATCH_TICK_S)
+            if kicked:
+                self._watch_kick.clear()
+            if self._power_watch_stop.is_set() or self.abortRequested():
                 return
             try:
-                self._power_watch_tick()
+                self._power_watch_pass(kicked)
             except Exception as exc:
                 self._log("power watchdog error: {0}".format(exc),
                           xbmc.LOGWARNING, force=True)
 
-    def _power_watch_tick(self):
-        if not self.pause_on_tv_off:
-            return
-        # Cheap info-label gate (no object construction) — when idle this is all that runs.
-        if not xbmc.getCondVisibility("Player.HasVideo") \
-                or xbmc.getCondVisibility("Player.Paused"):
-            return
+    def _power_watch_pass(self, kicked):
+        now = time.monotonic()
         with self._bus_lock:
+            tv = self._tv_power
+            epoch = self._tv_on_epoch
             displayed = self._displayed_pa
-        # Only our case: a video is playing and the TV should be showing Kodi. If the
-        # TV is on another input the input-switch path already handled the pause.
-        if displayed != self.phys_addr:
-            return
-        # The TV reports "on" whenever its panel is on (menu included), so one missing
-        # power-status reply already means off — confirm immediately to reject a one-off
-        # bus glitch, then pause. A key the TV just forwarded also means on (and while a
-        # key is held its repeats delay the reply past our timeout).
-        if self._tv_key_recent() or self._tv_reports_on():
-            return
-        if self._tv_key_recent() or self._tv_reports_on():
-            return
-        self._log("TV reports no power status (off) while playing on Kodi -> pausing",
-                  force=True)
-        self._update_displayed(_DISPLAY_OFF, "TV-off", from_bus=True)
+            req_due = self._probe_reqs[0] if self._probe_reqs else None
+            wake_pending = self._wake_pending_since
+        # Cheap info-label checks (no object construction); when idle only the first runs.
+        has_media = xbmc.getCondVisibility("Player.HasMedia")
+        has_video = has_media and xbmc.getCondVisibility("Player.HasVideo")
+        audio_only = has_media and not has_video and xbmc.getCondVisibility("Player.HasAudio")
+        paused = has_media and xbmc.getCondVisibility("Player.Paused")
+        if audio_only:
+            self._music_seen_at = now
+        if tv is not False:
+            self._off_rechecks = []
+        if wake_pending is not None:
+            self._settle_pending_wake(now - wake_pending, has_media, has_video, audio_only)
 
-    def _tv_reports_on(self):
-        """True only if the TV actively reports power-status 'on' (its panel is on, menu
-        or not). False when it does not reply (off/standby). On any probe error, assume
-        on so we never pause on a probe failure."""
+        mute_on = self.mute_on_tv_off and self._follower_mode == _CEC_MODE_EXCL
+        # Today's pause path: a video plays and the TV should be showing Kodi.
+        pause_watch = self.pause_on_tv_off and has_video and not paused \
+            and displayed == self.phys_addr
+        # Something audible that the mute would silence.
+        mute_watch = mute_on and tv is not False and has_media and not paused \
+            and not (audio_only and self.mute_keep_music)
+        if pause_watch or mute_watch:
+            interval, fast = _TV_WATCH_TICK_S, True
+        elif mute_on:
+            fast = False
+            if tv is None:
+                interval = _TV_WATCH_TICK_S  # find out quickly after a start
+            elif tv:
+                interval = _TV_IDLE_PROBE_S
+            else:
+                interval = _TV_OFF_PROBE_S
+        else:
+            interval, fast = None, False
+        if interval is not None and self._unknown_streak >= _UNKNOWN_STREAK_MAX:
+            interval = max(interval, _TV_IDLE_PROBE_S)
+
+        due = False
+        if interval is None:
+            if req_due is not None and now >= req_due:
+                if self.pause_on_tv_off or self.switch_source_on_resume:
+                    # Nothing watched now, but the pause / One-Touch-Play paths still want
+                    # to know (e.g. 5 s after our own standby): one slow probe.
+                    interval, due = _TV_IDLE_PROBE_S, True
+                else:
+                    with self._bus_lock:
+                        self._probe_reqs = [t for t in self._probe_reqs if t > now]
+        else:
+            due = self._last_probe_at is None or now - self._last_probe_at >= interval
+            if self._off_rechecks and now >= self._off_rechecks[0]:
+                self._off_rechecks.pop(0)
+                due = True
+            if req_due is not None and now >= req_due:
+                due = True
+        if due and self._adapter_ready.is_set():
+            with self._bus_lock:
+                self._probe_reqs = [t for t in self._probe_reqs if t > now]
+            self._last_probe_at = now
+            self._run_power_probe(fast, tv, pause_watch)
+            now = time.monotonic()
+            with self._bus_lock:
+                tv = self._tv_power
+                epoch = self._tv_on_epoch
+
+        desired, why = self._mute_desired(tv, has_media, audio_only, now)
+        retry_due = 0.0 < self._mute_retry_after <= now
+        if kicked or retry_due or self._mute_startup_pending \
+                or desired != self._last_mute_desired:
+            self._last_mute_desired = desired
+            self._reconcile_mute(desired, why, tv, epoch, now)
+
+    def _run_power_probe(self, fast, tv, pause_watch):
+        """Probe the TV's power (watchdog thread only: one probe in flight). One "on" answer
+        proves on. "Off" needs two answers in a row and passes _commit_off_verdict."""
+        started = time.monotonic()
+        if self._tv_alive_recent(started):
+            return  # the TV just talked to us, so it is on (and held keys delay its reply)
+        with self._bus_lock:
+            displayed_at = self._displayed_at
+        first = self._probe_power(_TV_REPLY_TIMEOUT_MS if fast else _TV_CONFIRM_TIMEOUT_MS)
+        if first is None:
+            self._note_unknown_probe()
+            return
+        self._unknown_streak = 0
+        if first:
+            self._set_tv_power(True, "power status on")
+            return
+        if tv is False and not pause_watch:
+            return  # still off
+        second = self._probe_power(_TV_CONFIRM_TIMEOUT_MS)
+        if second is None:
+            self._note_unknown_probe()
+            return
+        if second:
+            self._set_tv_power(True, "power status on")
+            return
+        self._commit_off_verdict(started, displayed_at)
+
+    def _note_unknown_probe(self):
+        self._unknown_streak += 1
+        if self._unknown_streak == _UNKNOWN_STREAK_MAX:
+            self._log("TV power probes inconclusive {0} times in a row -> probing every {1}s"
+                      .format(_UNKNOWN_STREAK_MAX, _TV_IDLE_PROBE_S), xbmc.LOGWARNING, force=True)
+
+    def _commit_off_verdict(self, started, displayed_at):
+        """Two probes found no power-status reply. Treat the TV as off unless it showed signs
+        of life meanwhile, all in one _bus_lock section, so a message the follower records
+        during the probes is never overwritten (2026-11-21 21:00:02)."""
+        pause_cond = self.pause_on_tv_off and xbmc.getCondVisibility("Player.HasVideo") \
+            and not xbmc.getCondVisibility("Player.Paused")
+        now = time.monotonic()
+        reason = None
+        pause = False
+        prev_power = prev_pa = None
+        with self._bus_lock:
+            alive = self._tv_alive_at
+            if alive is not None and (alive >= started or now - alive < _TV_KEY_ALIVE_S):
+                reason = "the TV just sent a message"
+            elif self._wake_sent_at is not None \
+                    and now - self._wake_sent_at < _TV_WAKE_GRACE_S:
+                reason = "the TV is still waking up"
+            elif self._displayed_at != displayed_at:
+                reason = "the TV changed input meanwhile"
+            else:
+                prev_power = self._tv_power
+                self._tv_power = False
+                prev_pa = self._displayed_pa
+                pause = pause_cond and prev_pa == self.phys_addr
+                if pause:  # today's TV-off pause (what _update_displayed did)
+                    self._displayed_pa = _DISPLAY_OFF
+                    self._displayed_at = now
+                    self._bus_pa_at = now
+        if reason:
+            self._log("no power-status reply, but {0} -> not treating the TV as off"
+                      .format(reason))
+            return
+        self._off_rechecks = [now + delay for delay in _TV_OFF_RECHECK_S]
+        if prev_power is not False:
+            self._log("TV power: {0} -> off (no power-status reply)".format(
+                _power_name(prev_power)), force=True)
+        if pause:
+            self._log("TV is off while a video plays on Kodi -> pausing", force=True)
+            self._on_display_changed(prev_pa, _DISPLAY_OFF, "TV-off")
+
+    def _probe_power(self, timeout_ms):
+        """Ask the TV for its power status. True = on, False = off, None = unknown (see
+        _classify_power_reply). -s skips cec-ctl's adapter info printout."""
         try:
             out = subprocess.run(
-                [CEC_CTL, "-d", self.cec_device, "--to", "0",
-                 "--give-device-power-status", "--timeout", str(_TV_REPLY_TIMEOUT_MS)],
+                [CEC_CTL, "-d", self.cec_device, "-s", "--to", "0",
+                 "--give-device-power-status", "--timeout", str(timeout_ms)],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=4, text=True).stdout
+                timeout=4, text=True, errors="replace", check=False).stdout
         except Exception as exc:
             self._log("TV power probe error: {0}".format(exc), xbmc.LOGWARNING)
-            return True
-        return "pwr-state: on" in out
-
-    def _tv_key_recent(self):
-        with self._bus_lock:
-            at = self._tv_key_at
-        return at is not None and time.monotonic() - at < _TV_KEY_ALIVE_S
+            return None
+        result = _classify_power_reply(out)
+        if self.debug:
+            match = _RESPONSE_TIME_RE.search(out or "")
+            self._log("TV power probe ({0} ms): {1}{2}".format(
+                timeout_ms, _power_name(result),
+                ", {0} ms".format(match.group(1)) if match else ""), xbmc.LOGDEBUG)
+        return result
 
     def _configure_adapter(self):
         """Claim the Playback logical address so the adapter stays configured and
@@ -486,21 +783,29 @@ class CECMonitor(xbmc.Monitor):
                 fd = os.open(self.cec_device, os.O_RDWR | os.O_NONBLOCK)
                 mode = self._claim_follower(fd)
                 if mode == _CEC_MODE_EXCL:
+                    # Reconfiguring clears the logical address, which aborts a probe in
+                    # flight: no probes until it is done.
+                    self._adapter_ready.clear()
                     self._configure_adapter()
                 self._assert_phys_addr(fd)
                 self._cec_fd = fd
+                self._follower_mode = mode
+                self._adapter_ready.set()
                 self._log("CEC follower started on {0} (mode=0x{1:02x})".format(
                     self.cec_device, mode), force=True)
+                self._request_probe()  # (re)learn the TV's power now
                 backoff = 1.0
                 self._follower_loop(fd)
             except Exception as exc:
                 self._log("CEC follower error: {0}".format(exc),
                           xbmc.LOGWARNING, force=True)
             finally:
+                # Not reading the bus: TV-on messages can't be seen until it is back.
+                self._follower_mode = None
                 if fd is not None:
                     try:
                         os.close(fd)
-                    except Exception:
+                    except OSError:
                         pass
                 self._cec_fd = None
             if self._follower_stop.is_set() or self.abortRequested():
@@ -534,12 +839,11 @@ class CECMonitor(xbmc.Monitor):
         msg = buf[_CEC_MSG_OFF:_CEC_MSG_OFF + length]
         initiator, destination = msg[0] >> 4, msg[0] & 0xF
         opcode = msg[1]
+        if initiator == _LA_TV:
+            self._note_tv_message(opcode, msg, length)
         if opcode in (OP_USER_CONTROL_PRESSED, OP_USER_CONTROL_RELEASED):
-            if initiator == _LA_TV:
-                with self._bus_lock:
-                    self._tv_key_at = time.monotonic()
-                if opcode == OP_USER_CONTROL_PRESSED and length >= 3:
-                    self._on_remote_key(msg[2])
+            if initiator == _LA_TV and opcode == OP_USER_CONTROL_PRESSED and length >= 3:
+                self._on_remote_key(msg[2])
             return
         if opcode == OP_GIVE_DEVICE_POWER_STATUS and destination != _LA_BROADCAST \
                 and initiator != _LA_BROADCAST:
@@ -555,13 +859,14 @@ class CECMonitor(xbmc.Monitor):
         # claim), which must not pause Kodi.
         if opcode == OP_ACTIVE_SOURCE and length >= 4:
             pa = (msg[2] << 8) | msg[3]
-            name = 'ACTIVE_SOURCE'
+            name = 'ACTIVE_SOURCE' if initiator == _LA_TV \
+                else 'ACTIVE_SOURCE (LA {0})'.format(initiator)
         elif opcode == OP_SET_STREAM_PATH and length >= 4:
             pa = (msg[2] << 8) | msg[3]
             name = 'SET_STREAM_PATH'
         elif opcode == OP_ROUTING_CHANGE and length >= 6:
             pa = (msg[4] << 8) | msg[5]   # new-phys-addr
-            name = 'ROUTING_CHANGE'
+            name = 'ROUTING_CHANGE from {0}'.format(_format_pa((msg[2] << 8) | msg[3]))
         else:
             return
         if pa == _INVALID_PA:
@@ -572,6 +877,44 @@ class CECMonitor(xbmc.Monitor):
             # The TV is switching to us: confirm with <Active Source> (CEC routing
             # control). The TV only forwards its remote keys to the active source.
             self._fire("active_source", "TV selected Kodi ({0}) -> active source".format(name))
+
+    def _note_tv_message(self, opcode, msg, length):
+        """Power evidence from a message the TV (logical address 0) sent. Follower thread:
+        records state only, never calls into Kodi."""
+        name = _TV_ON_OPCODES.get(opcode)
+        if name is not None:
+            self._set_tv_power(True, name, alive=True)
+            return
+        if opcode == OP_GIVE_DEVICE_POWER_STATUS:
+            return  # it polls the Pi in standby too: no evidence either way
+        if opcode == OP_REPORT_POWER_STATUS and length >= 3:
+            # A reply that came after cec-ctl stopped waiting lands here, as would a CEC 2.0
+            # TV announcing a power change.
+            state = msg[2]
+            on = state in (0x00, 0x02)
+            with self._bus_lock:
+                believed_on = self._tv_power is True
+            self._log("TV reported power status 0x{0:02x}".format(state),
+                      xbmc.LOGDEBUG if on and believed_on else xbmc.LOGINFO)
+            if on:
+                self._set_tv_power(True, "TV reported power on", alive=True)
+            else:
+                self._request_probe(3.0)  # some TVs still answer "on" while shutting down
+            return
+        if opcode == OP_STANDBY:
+            self._log("TV sent <Standby> -> checking its power")
+            self._request_probe(3.0)
+            return
+        # Anything else while we think the TV is off: check (at most every _TV_IDLE_PROBE_S).
+        now = time.monotonic()
+        with self._bus_lock:
+            believed_off = self._tv_power is False
+        if believed_off and (self._last_tv_probe_req is None
+                             or now - self._last_tv_probe_req >= _TV_IDLE_PROBE_S):
+            self._last_tv_probe_req = now
+            self._log("TV sent opcode 0x{0:02x} while believed off -> checking its power"
+                      .format(opcode))
+            self._request_probe()
 
     # ------------------------------------------------------------ active-source probe
     def _start_probe_loop(self):
@@ -694,6 +1037,7 @@ class CECMonitor(xbmc.Monitor):
             "screensaver still active after {0} min -> TV standby".format(
                 self.standby_delay_min),
         )
+        self._request_probe(_STANDBY_CONFIRM_S)  # confirm it went off (mutes Kodi then)
 
     def _schedule_standby(self, delay_secs):
         self._cancel_standby_timer()
@@ -755,17 +1099,95 @@ class CECMonitor(xbmc.Monitor):
 
     def onScreensaverDeactivated(self):
         self._cancel_standby_timer()
+        tv_off = self._tv_believed_off()
+        if tv_off:
+            self._request_probe()
         if not self.wake_enabled:
             self._log("screensaver dismissed; TV wake disabled in settings")
             return
-        self._fire("image_view_on", "screensaver dismissed -> TV wake")
-        if self.wake_active_source:
+        if tv_off and self._music_keeps_tv_off_mode() and self._screensaver_skips_audio():
+            # With "disable screensaver for audio" Kodi never runs the screensaver during
+            # music, so music starting is what closed it: keep the TV off, as the user chose.
+            has_video = xbmc.getCondVisibility("Player.HasVideo")
+            if not has_video and xbmc.getCondVisibility("Player.HasAudio"):
+                self._log("screensaver closed by music while the TV is off -> leaving the TV "
+                          "off", force=True)
+                return
+            if not has_video and self._playback_opening():
+                # Kodi closes the screensaver as soon as playback is asked for, before a
+                # player exists (a plugin or stream still opening): decide once it is known
+                # whether this is music or video.
+                with self._bus_lock:
+                    self._wake_pending_since = time.monotonic()
+                self._log("screensaver closed while something opens with the TV off -> "
+                          "waking the TV only if it is not music", force=True)
+                self._kick_watch()
+                return
+        self._wake_tv("screensaver dismissed -> TV wake", self.wake_active_source)
+
+    def _wake_tv(self, label, switch_input=True):
+        """<Image View On> (+ <Active Source> and a self-claim): turn the TV on to Kodi."""
+        self._mark_wake_sent()
+        self._fire("image_view_on", label)
+        if switch_input:
             self._fire("active_source", "  + active source (HDMI input switch)")
             self._update_displayed(self.phys_addr, "self-claim", from_bus=False)
 
+    def _settle_pending_wake(self, waited, has_media, has_video, audio_only):
+        """Watchdog: the screensaver closed while something was opening with the TV off."""
+        if audio_only:
+            verdict = None
+            self._log("it is music -> leaving the TV off", force=True)
+        elif has_video:
+            verdict = "video started"
+        elif waited >= _WAKE_DEFER_MAX_S:
+            verdict = "nothing started"
+        elif waited >= 3 and not has_media and not self._playback_opening():
+            verdict = "nothing is opening any more"
+        else:
+            return  # still opening
+        with self._bus_lock:
+            self._wake_pending_since = None
+        if verdict and not self._stopping:
+            self._wake_tv("screensaver dismissed ({0}) -> TV wake".format(verdict),
+                          self.wake_active_source)
+
+    def _tv_believed_off(self):
+        with self._bus_lock:
+            return self._tv_power is False
+
+    def _music_keeps_tv_off_mode(self):
+        """The user keeps music audible while the TV is off; music then doesn't turn it on."""
+        return self.mute_on_tv_off and self.mute_keep_music \
+            and self._follower_mode == _CEC_MODE_EXCL
+
+    def _music_loaded(self):
+        return xbmc.getCondVisibility("Player.HasAudio") \
+            and not xbmc.getCondVisibility("Player.HasVideo")
+
+    @staticmethod
+    def _playback_opening():
+        """Playback was asked for but its streams aren't open yet (a plugin resolving behind
+        the busy dialog, or a stream player still starting)."""
+        if xbmc.getCondVisibility("Player.HasMedia"):
+            return not xbmc.getCondVisibility("Player.HasVideo") \
+                and not xbmc.getCondVisibility("Player.HasAudio")
+        return xbmc.getCondVisibility("Window.IsActive(busydialog)") \
+            or xbmc.getCondVisibility("Window.IsActive(busydialognocancel)")
+
+    def _screensaver_skips_audio(self):
+        """Kodi's "disable screensaver for audio" (screensaver.disableforaudio, default on)."""
+        try:
+            return bool(self._jsonrpc("Settings.GetSettingValue",
+                                      {"setting": "screensaver.disableforaudio"})["value"])
+        except Exception as exc:
+            self._log("reading screensaver.disableforaudio failed: {0}".format(exc),
+                      xbmc.LOGWARNING, force=True)
+            return False
+
     # ------------------------------------------------------ pause on input switch
     def _schedule_pause_eval(self, pa_str):
-        if not self.pause_on_input_switch:
+        if not self.pause_on_input_switch or self._stopping:
             return
         debounce = max(0, self.input_switch_debounce_ms) / 1000.0
         with self._pause_lock:
@@ -812,17 +1234,38 @@ class CECMonitor(xbmc.Monitor):
             self._log("input returned to Kodi -> resume playback", force=True)
         self._we_paused = False
 
+    def _on_playback_started(self):
+        # New playback: re-evaluate the mute. If we think the TV is off, check now so a wrong
+        # "off" can't keep a video silent - not for kept music, whose mute comes off anyway.
+        if self._tv_believed_off() and not (self._music_keeps_tv_off_mode()
+                                            and self._music_loaded()):
+            self._request_probe()
+        self._kick_watch()
+
     def _on_playback_resumed(self):
         # Kodi playback was un-paused. The user is now driving playback, so we no
-        # longer "own" any pause. If the TV is currently on another input, pull it
-        # back to Kodi (One Touch Play) so resuming actually shows Kodi on screen.
+        # longer "own" any pause. If the TV is currently on another input, or known to be
+        # off, pull it back to Kodi (One Touch Play) so resuming actually shows Kodi.
         self._we_paused = False
-        if not self.switch_source_on_resume:
-            return
         with self._bus_lock:
             displayed = self._displayed_pa
-        if displayed == self.phys_addr:
+            tv_off = self._tv_power is False
+            waking = self._wake_sent_at is not None \
+                and time.monotonic() - self._wake_sent_at < _TV_WAKE_GRACE_S
+        music = self._music_keeps_tv_off_mode() and self._music_loaded()
+        if tv_off and not music:
+            self._request_probe()
+        self._kick_watch()
+        if not self.switch_source_on_resume:
             return
+        if displayed == self.phys_addr and not tv_off:
+            return
+        if waking:
+            return  # we just woke it (e.g. our own resume after the screensaver closed)
+        if tv_off and music:
+            self._log("music resumed while the TV is off -> leaving the TV off", force=True)
+            return
+        self._mark_wake_sent()
         self._fire("image_view_on", "playback resumed -> wake/select TV")
         self._fire("active_source", "  + switch TV to Kodi (active source)")
         self._update_displayed(self.phys_addr, "self-claim", from_bus=False)
@@ -883,7 +1326,10 @@ class CECMonitor(xbmc.Monitor):
                 self._tap_timer.daemon = True
                 self._tap_timer.start()
         if start_boost:
-            self._start_speaker_wake("held {0} key".format(button))
+            # Not on the CEC follower thread: the boost changes Kodi's mute, which waits for
+            # Kodi's GUI thread.
+            threading.Thread(target=self._start_speaker_wake,
+                             args=("held {0} key".format(button),), daemon=True).start()
 
     def _send_tap(self, button):
         with self._remote_lock:
@@ -903,6 +1349,15 @@ class CECMonitor(xbmc.Monitor):
         # sender "service.cec.power" and message "speakers_wake" (UC Remote 3, Home Assistant).
         if sender == _ADDON_ID and method == "Other." + _NOTIFY_SPEAKERS_WAKE:
             self._start_speaker_wake("notification")
+        elif sender == "xbmc" and method == "Application.OnVolumeChanged":
+            # Someone (maybe us) changed volume or mute: the watchdog re-reads the real state.
+            # The payload is not used: its "muted" is Kodi's internal flag, which can differ
+            # from what is audible after a restart (see _startup_mute_check).
+            self._kick_watch()
+        elif sender == "xbmc" and method == "System.OnQuit":
+            # Kodi has saved its settings (mute included) or is about to, and drops mute
+            # changes from now on.
+            self._quitting = True
 
     def _jsonrpc(self, method, params):
         resp = json.loads(xbmc.executeJSONRPC(json.dumps(
@@ -927,7 +1382,7 @@ class CECMonitor(xbmc.Monitor):
             try:
                 self._wake_prior = self._volume_state()
                 if self._wake_prior[1]:
-                    self._jsonrpc("Application.SetMute", {"mute": False})
+                    self._set_mute(False)
                 self._jsonrpc("Application.SetVolume", {"volume": _BOOST_VOLUME})
             except Exception as exc:
                 self._log("speaker wake failed: {0}".format(exc),
@@ -949,7 +1404,9 @@ class CECMonitor(xbmc.Monitor):
                     self._finish_speaker_wake()
                     return
             if self.waitForAbort(min(left, 0.5)):
-                # Kodi is exiting: restore now so the boosted volume is never saved.
+                # The add-on is stopping: restore now. (When Kodi itself quits it has already
+                # saved its settings at this point, so a boost cut short by quitting Kodi is
+                # saved at 100% - see CHANGELOG.)
                 with self._wake_lock:
                     self._finish_speaker_wake()
                 return
@@ -971,16 +1428,315 @@ class CECMonitor(xbmc.Monitor):
                 self._log("speaker wake: volume changed to {0} during the boost; "
                           "keeping it".format(now_volume), force=True)
             if muted and not now_muted:
-                self._jsonrpc("Application.SetMute", {"mute": True})
+                self._set_mute(True)
         except Exception as exc:
             self._log("speaker wake restore failed: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
+        self._kick_watch()  # a mute decision may have waited for the boost to end
 
-    def _stop_speaker_wake(self):
-        thread = self._wake_thread
-        if thread is not None and thread.is_alive() \
-                and thread is not threading.current_thread():
-            thread.join(timeout=3)
+    # ------------------------------------------------------- mute while the TV is off
+    def _muted(self):
+        """Kodi's real mute state (the audio engine's flag), or None if it can't be read."""
+        try:
+            return self._volume_state()[1]
+        except Exception as exc:
+            self._log("reading Kodi's mute state failed: {0}".format(exc),
+                      xbmc.LOGWARNING, force=True)
+            return None
+
+    def _set_mute(self, target):
+        """Bring Kodi's mute to `target`; True if Kodi now reports it. Call with _wake_lock
+        held (the single lock for this add-on's mute and volume changes).
+
+        Kodi's "Mute" builtin flips the mute directly (ApplicationBuiltins.cpp: ToggleMute).
+        JSON-RPC Application.SetMute instead travels as a GUI action: during an AirPlay
+        session Kodi forwards it to the sending phone or Mac as a DACP "mutetoggle"
+        (AirTunesServer.cpp), and it keeps the volume bar on screen while muted. The builtin
+        is a plain toggle, so read the real state first and check it after.
+
+        wait=True returns once Kodi's GUI thread has run it (at once after Kodi stopped its
+        message queue on quit) and, in Kodi 21, holds Python's shared lock meanwhile: call it
+        rarely, never from the CEC follower thread, and not once Kodi is quitting."""
+        if self._quitting:
+            return False
+        current = self._muted()
+        if current is None:
+            return False
+        if current is target:
+            return True
+        xbmc.executebuiltin("Mute", True)
+        return self._muted() is target
+
+    def _mute_desired(self, tv, has_media, audio_only, now):
+        """(desired, reason): True = Kodi should be muted, False = this add-on's mute should
+        go, None = keep things as they are (TV state unknown or not observable)."""
+        if not self.mute_on_tv_off:
+            return False, "mute while the TV is off was switched off"
+        if self._follower_mode == _CEC_MODE:
+            return False, "another CEC stack holds the bus, TV-on can't be seen"
+        if self._follower_mode is None or tv is None:
+            return None, "TV state unknown"
+        if tv:
+            return False, "TV on"
+        recent_music = self._music_seen_at is not None \
+            and now - self._music_seen_at < _MUSIC_SETTLE_S
+        if self.mute_keep_music and (audio_only or (recent_music and not has_media)):
+            return False, "music playing with the TV off"
+        return True, "TV off"
+
+    def _reconcile_mute(self, desired, why, tv, epoch, now):
+        """Watchdog thread. Bring Kodi's mute in line with the TV state, touching only a mute
+        this add-on made: it mutes only an unmuted Kodi and then owns that mute, and it
+        unmutes only while it still owns it. An unmute by anyone else while the TV is off
+        wins until the TV has been on again."""
+        if self._quitting or self._stopping:
+            return
+        with self._wake_lock:
+            boost = self._wake_thread is not None
+            if self._mute_startup_pending:
+                if boost or not self._startup_mute_check(desired, tv, epoch, now):
+                    return  # (a boost's end kicks the watchdog)
+            if now < self._mute_retry_after:
+                return
+            self._mute_retry_after = 0.0
+            muted = self._muted()
+            if muted is None:
+                self._mute_retry_after = now + _MUTE_RETRY_S
+                return
+            if boost:
+                self._seen_muted = None  # the boost changes the mute on purpose
+            else:
+                if self._seen_muted and not muted:
+                    # Muted before, unmuted now, and not by us: the user's (or an app's) choice.
+                    was_owned, self._mute_owned = self._mute_owned, False
+                    if tv is False and self._mute_override_epoch != epoch:
+                        self._mute_override_epoch = epoch
+                        self._save_marker(held=False, override=True)
+                        self._log("Kodi was unmuted while the TV is off -> leaving the sound "
+                                  "alone until the TV has been on again", force=True)
+                    elif was_owned:
+                        self._save_marker(held=False)
+                self._seen_muted = muted
+            if tv and self._marker_state is not None and self._marker_state[1]:
+                self._save_marker(override=False)  # the TV was on: that override is over
+            if desired is None:
+                return
+            if desired:
+                if self._mute_owned or self._mute_override_epoch == epoch:
+                    return
+                if boost:
+                    # A speaker-wake boost has Kodi unmuted for a few seconds: let it end muted.
+                    volume, prior_muted = self._wake_prior
+                    if not prior_muted:
+                        self._save_marker(held=True)
+                        self._wake_prior = (volume, True)
+                        self._mute_owned = True
+                        self._log("{0} during speaker wake -> Kodi mutes when it ends"
+                                  .format(why), force=True)
+                    return
+                if muted:
+                    return  # muted by someone else: theirs, not ours to undo
+                self._save_marker(held=True)  # before muting: Kodi may save the mute any time
+                if self._set_mute(True):
+                    self._mute_owned = True
+                    self._seen_muted = True
+                    self._log("{0} -> Kodi muted".format(why), force=True)
+                else:
+                    self._save_marker(held=False)
+                    self._mute_retry_after = now + _MUTE_RETRY_S
+                    self._log("{0}: muting Kodi did not take (someone else changed it?); "
+                              "checking again in {1}s".format(why, _MUTE_RETRY_S),
+                              xbmc.LOGWARNING, force=True)
+            elif self._mute_owned:
+                if boost:
+                    volume, _ = self._wake_prior
+                    self._wake_prior = (volume, False)
+                    self._mute_owned = False
+                    self._save_marker(held=False)
+                    self._log("{0} during speaker wake -> Kodi stays unmuted when it ends"
+                              .format(why), force=True)
+                elif not muted or self._set_mute(False):
+                    self._mute_owned = False
+                    self._seen_muted = False
+                    self._save_marker(held=False)
+                    self._log("{0} -> Kodi unmuted".format(why), force=True)
+                else:
+                    self._mute_retry_after = now + _MUTE_RETRY_S  # still ours: try again
+                    self._log("{0}: unmuting Kodi did not take; trying again in {1}s".format(
+                        why, _MUTE_RETRY_S), xbmc.LOGWARNING, force=True)
+
+    def _startup_mute_check(self, desired, tv, epoch, now):
+        """Once per start when the last session left the marker, i.e. Kodi may have saved
+        this add-on's mute. Returns False while it still has to wait. Call with _wake_lock.
+
+        Kodi 21 restores a saved mute only into its internal flag, not into the audio engine
+        (Application.cpp Initialize: GetActiveAE()->SetMute(appVolume->IsMuted()), since
+        PR #21938). Kodi then starts audible but "muted" inside, and its next mute toggle
+        just clears that flag, so the mute key seems dead once. Toggles below fix that."""
+        waited = now - self._started_at
+        if waited < _STARTUP_CHECK_MIN_S:
+            return False  # let Kodi's main loop get going
+        if desired is None and waited < _STARTUP_CHECK_MAX_S:
+            return False  # TV state not known yet
+        muted = self._muted()
+        if muted is None:
+            return False
+        held, override = self._marker_state
+        self._mute_startup_pending = False
+        self._seen_muted = muted
+        if muted:
+            # Kodi 21 always starts unmuted, so this is an add-on restart without a Kodi
+            # restart. Only a mute the marker says this add-on still held is ours.
+            if held and desired:
+                self._mute_owned = True
+                self._log("startup: Kodi is muted and the TV is off -> keeping this "
+                          "add-on's mute", force=True)
+            elif held:
+                if self._set_mute(False):
+                    self._seen_muted = False
+                    self._delete_marker()
+                    self._log("startup: TV on -> gave back this add-on's mute", force=True)
+                else:
+                    self._mute_owned = True  # the normal path retries
+            else:
+                self._delete_marker()
+                self._log("startup: Kodi is muted -> leaving that mute to you", force=True)
+            return True
+        if desired and not override:
+            # The first toggle may only clear Kodi's internal flag: allow a second one.
+            if self._set_mute(True) or self._set_mute(True):
+                self._mute_owned = True
+                self._seen_muted = True
+                self._save_marker(held=True)
+                self._log("startup: TV off -> Kodi muted", force=True)
+            else:
+                self._mute_retry_after = now + _MUTE_RETRY_S
+                self._log("startup: muting Kodi did not take", xbmc.LOGWARNING, force=True)
+            return True
+        # End audible with a working mute key. If Kodi kept the saved mute inside, the first
+        # toggle clears it without an audible change; if not, it mutes and the second toggle
+        # unmutes again.
+        if not self._quitting:
+            xbmc.executebuiltin("Mute", True)
+            if self._muted():
+                xbmc.executebuiltin("Mute", True)
+        if self._muted():
+            self._seen_muted = True
+            self._log("startup: could not clear the mute left from the last session",
+                      xbmc.LOGWARNING, force=True)
+        elif desired and override:
+            # The user had unmuted during this TV-off period before Kodi restarted.
+            self._mute_override_epoch = epoch
+            self._log("startup: TV still off and you had unmuted Kodi -> leaving the sound on",
+                      force=True)
+        else:
+            self._delete_marker()
+            self._log("startup: cleared the mute this add-on left from the last session "
+                      "(Kodi 21 restart fix)", force=True)
+        return True
+
+    def _release_mute_on_stop(self):
+        """Add-on stopping: give back a mute this add-on holds. Works when the add-on is
+        disabled or updated; when Kodi quits it has already saved the mute and ignores
+        changes, so the marker stays "held" and the next start cleans up."""
+        with self._wake_lock:
+            if not self._mute_owned:
+                return
+            if self._quitting:
+                self._log("Kodi is quitting while this add-on holds the mute -> the next "
+                          "start clears it", force=True)
+                return
+            self._mute_owned = False
+            if self._wake_thread is not None:
+                # A boost that is still finishing must not restore this add-on's mute.
+                volume, _ = self._wake_prior
+                self._wake_prior = (volume, False)
+                self._save_marker(held=False)
+                self._log("add-on stopping -> Kodi stays unmuted after speaker wake",
+                          force=True)
+            elif self._set_mute(False):
+                self._save_marker(held=False)
+                self._log("add-on stopping -> Kodi unmuted", force=True)
+            else:
+                self._log("add-on stopping: could not unmute Kodi", xbmc.LOGWARNING,
+                          force=True)
+
+    def _marker_path(self):
+        return os.path.join(self._profile_dir, _MUTE_MARKER)
+
+    def _read_marker(self):
+        """(held, override) from the marker, or None without one. Unreadable counts as
+        "released": never take over a mute on a guess."""
+        try:
+            with open(self._marker_path(), encoding="utf-8") as marker:
+                words = marker.read().split()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except (OSError, UnicodeDecodeError, ValueError):
+            return (False, False)
+        return (bool(words) and words[0] == "held", "override" in words)
+
+    def _save_marker(self, held=None, override=None):
+        """Update the marker (held = this add-on's mute is on; override = the user unmuted
+        during this TV-off period). Written before muting, so a later start can repair a
+        mute Kodi saved meanwhile; only _startup_mute_check removes it. Call with
+        _wake_lock held."""
+        old_held, old_override = self._marker_state or (False, False)
+        state = (old_held if held is None else held,
+                 old_override if override is None else override)
+        if state == self._marker_state:
+            return
+        path = self._marker_path()
+        try:
+            os.makedirs(self._profile_dir, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as marker:
+                marker.write("held\n" if state[0] else "released\n")
+                if state[1]:
+                    marker.write("override\n")
+                marker.flush()
+                os.fsync(marker.fileno())
+            os.replace(tmp, path)
+            self._marker_state = state
+        except OSError as exc:
+            self._log("could not write {0}: {1}".format(path, exc), xbmc.LOGWARNING,
+                      force=True)
+
+    def _delete_marker(self):
+        try:
+            os.remove(self._marker_path())
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self._log("could not remove {0}: {1}".format(self._marker_path(), exc),
+                      xbmc.LOGWARNING, force=True)
+            return
+        self._marker_state = None
+
+    # ----------------------------------------------------------------------- shutdown
+    def shutdown(self):
+        """Stop within Kodi's 5 s budget: signal every thread that produces events first,
+        then join them against one deadline, let a speaker-wake boost restore, and give
+        back a mute this add-on holds."""
+        deadline = time.monotonic() + _SHUTDOWN_BUDGET_S
+        self._stopping = True  # a pass that outlives the joins below must not mute or pause
+        self._power_watch_stop.set()
+        self._watch_kick.set()
+        self._follower_stop.set()
+        self._standby_cancel.set()
+        self._probe_stop.set()
+        with self._lock:
+            standby, self._standby_thread = self._standby_thread, None
+        with self._state_lock:
+            probe, self._probe_thread = self._probe_thread, None
+        for thread in (self._power_watch_thread, self._follower_thread, standby, probe):
+            _join(thread, deadline)
+        self._power_watch_thread = self._follower_thread = None
+        _join(self._wake_thread, deadline)  # the boost restores itself on abort
+        self._release_mute_on_stop()
+        self._stop_pause_timer()
+        self._stop_remote()
+        self._reap()
 
 
 class CECPlayer(xbmc.Player):
@@ -990,12 +1746,26 @@ class CECPlayer(xbmc.Player):
         super().__init__()
         self._mon = monitor
 
-    def onPlayBackResumed(self):
+    def _call(self, event, handler):
         try:
-            self._mon._on_playback_resumed()
+            handler()
         except Exception as exc:
-            xbmc.log("[service.cec.power] onPlayBackResumed error: {0}".format(exc),
-                     xbmc.LOGWARNING)
+            xbmc.log("[service.cec.power] {0} error: {1}".format(event, exc), xbmc.LOGWARNING)
+
+    def onAVStarted(self):
+        self._call("onAVStarted", self._mon._on_playback_started)
+
+    def onAVChange(self):
+        self._call("onAVChange", self._mon._kick_watch)
+
+    def onPlayBackStopped(self):
+        self._call("onPlayBackStopped", self._mon._kick_watch)
+
+    def onPlayBackEnded(self):
+        self._call("onPlayBackEnded", self._mon._kick_watch)
+
+    def onPlayBackResumed(self):
+        self._call("onPlayBackResumed", self._mon._on_playback_resumed)
 
 
 def _run_script_entry(argv):
@@ -1051,12 +1821,6 @@ if __name__ == "__main__":
         if monitor.waitForAbort(60):
             break
         monitor._reap()
-    monitor._cancel_standby_timer()
-    monitor._stop_pause_timer()
-    monitor._stop_remote()
-    monitor._stop_speaker_wake()
-    monitor._stop_power_watch()
-    monitor._stop_follower()
-    monitor._reap()
+    monitor.shutdown()
     del player
     xbmc.log("[service.cec.power] stopped", xbmc.LOGINFO)
