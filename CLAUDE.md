@@ -3,7 +3,7 @@
 Kodi 21 service add-on: HDMI-CEC for a Raspberry Pi 5. It handles TV standby and wake, the TV remote, pausing or stopping and muting when the TV is off, and speaker wake. The parent folder's CLAUDE.md (memory, planning and auditing rules) applies too.
 
 ## Where things are
-- **Source of truth:** this repo (local git, no remote). Never edit the installed copy in `~/.kodi/addons/service.cec.power`.
+- **Source of truth:** this repo (git; public at github.com/mmadalone/service.cec.power, GPL-2.0-or-later). Never edit the installed copy in `~/.kodi/addons/service.cec.power`.
 - **Code:** `resources/lib/`:
   - `cec_power.py`: the service.
   - `cec_common.py`: names shared with RunScript, and the RunScript handling.
