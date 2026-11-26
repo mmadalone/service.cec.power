@@ -233,5 +233,5 @@ msgid "Gaming-mode override"
 msgstr ""
 
 msgctxt "#30041"
-msgid "Gaming mode (suppresses standby; toggle with RunScript or kodi-send)"
+msgid "Gaming mode: no TV standby, no pause or stop on input switch or TV-off, no tune-in (toggle with RunScript or kodi-send)"
 msgstr ""

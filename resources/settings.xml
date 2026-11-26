@@ -138,7 +138,11 @@
                     </control>
                     <dependencies>
                         <dependency type="visible">
-                            <condition setting="pause_on_input_switch" operator="is">true</condition>
+                            <or>
+                                <condition setting="pause_on_input_switch" operator="is">true</condition>
+                                <condition setting="tv_off_video" operator="!is">0</condition>
+                                <condition setting="tv_off_livetv" operator="!is">0</condition>
+                            </or>
                         </dependency>
                     </dependencies>
                 </setting>

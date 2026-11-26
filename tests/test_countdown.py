@@ -1,6 +1,9 @@
 """Screensaver standby countdown while the TV is already off: no REQUEST_ACTIVE_SOURCE rounds
 (checked every round) and no pointless standby, but only when a probe found the TV off
-recently; a stale or wrong "off" takes today's path."""
+recently; a stale or wrong "off" takes today's path. The loop also stops at once when told
+to (it used to sit in a 60 s Kodi wait while Kodi's callback thread waited 2 s for it)."""
+import threading
+import time
 
 
 def queries(env):
@@ -18,17 +21,19 @@ def run_probe_loop(env, seconds, during=None):
     start = env.clock.monotonic()
     real_wait = mon.waitForAbort
 
+    stop = threading.Event()
+
     def wait(timeout=None):
         elapsed = env.clock.monotonic() - start
         if during is not None:
             during(elapsed)
         if elapsed >= seconds:
-            mon._probe_stop.set()
+            stop.set()
         return real_wait(timeout)          # always advances the clock (no endless inner loop)
 
     env.monkeypatch.setattr(mon, "waitForAbort", wait)
-    mon._probe_stop.clear()
-    mon._periodic_probe_loop()
+    mon._probe_stop = stop
+    mon._periodic_probe_loop(stop)
 
 
 def tv_off_fresh(env, **settings):
@@ -51,7 +56,7 @@ def test_bus_queries_while_the_tv_is_on(env):
     mon = env.start()
     mon._tv_power = True
     run_probe_loop(env, 600)
-    assert queries(env) == 11
+    assert queries(env) == 10                      # t = 0, 62, ... 558 s (2 s per probe)
 
 
 def test_queries_resume_when_the_tv_comes_on_during_the_countdown(env):
@@ -97,3 +102,39 @@ def test_tv_back_on_before_the_end_fires_as_today(env):
     mon._evaluate_and_fire_standby()
     assert standbys(env) == 1
     assert "standby decision: FIRE" in env.log_text()
+
+
+def blocking_kodi_wait(env, monkeypatch):
+    """Kodi's real waitForAbort: blocks for the whole timeout unless Kodi aborts."""
+    monkeypatch.setattr(env.mon, "waitForAbort",
+                        lambda timeout=None: env.kodi.abort.wait(timeout))
+
+
+def test_stopping_the_probe_loop_returns_at_once(env, monkeypatch):
+    mon = tv_off_fresh(env)                         # TV off: the loop goes straight to its wait
+    blocking_kodi_wait(env, monkeypatch)
+    env.real_start_probe_loop(mon)
+    thread = mon._probe_thread
+    time.sleep(0.2)
+    started = time.monotonic()
+    mon._stop_probe_loop()                          # e.g. the screensaver closed: wake the TV now
+    assert time.monotonic() - started < 0.3
+    thread.join(2)
+    assert not thread.is_alive()
+
+
+def test_a_new_loop_never_revives_an_old_one(env, monkeypatch):
+    mon = tv_off_fresh(env)
+    blocking_kodi_wait(env, monkeypatch)
+    env.real_start_probe_loop(mon)
+    old = mon._probe_thread
+    time.sleep(0.2)
+    mon._stop_probe_loop()
+    env.real_start_probe_loop(mon)                  # the screensaver starts again at once
+    new = mon._probe_thread
+    assert new is not old and new.is_alive()
+    old.join(2)
+    assert not old.is_alive() and new.is_alive()
+    mon._stop_probe_loop()
+    new.join(2)
+    assert not new.is_alive()

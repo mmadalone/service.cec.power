@@ -124,7 +124,8 @@ _OFF_FRESH_S = 60
 # What happens to video / live TV when the TV goes off (settings tv_off_video, tv_off_livetv).
 # Stage 1, at the "off" verdict: every choice but "keep playing" pauses what plays. Stage 2, at
 # the re-checks (_TV_OFF_RECHECK_S) that still find the TV off: the stop choices stop it, paused
-# or not. So a wrong "off" can only cause a short pause, and the +3 s re-check undoes that.
+# or not. So a wrong "off" can only cause a short pause, which the +3 s re-check undoes when
+# the TV was showing Kodi and "Resume when the TV switches back to Kodi" is on (the default).
 _TV_OFF_KEEP, _TV_OFF_PAUSE, _TV_OFF_STOP, _TV_OFF_STOP_RETUNE = 0, 1, 2, 3
 _TV_OFF_NAMES = ("keep playing", "pause", "stop", "stop + tune in again")
 _TV_OFF_STOPS = (_TV_OFF_STOP, _TV_OFF_STOP_RETUNE)
@@ -383,6 +384,10 @@ class CECMonitor(xbmc.Monitor):
 
         # Pause-on-input-switch state.
         self._pause_lock = threading.Lock()
+        # One pause/resume evaluation at a time (outermost lock, only taken by _pause_eval; Kodi
+        # calls are fine under it): a return to Kodi must not overtake a pause still in its Kodi
+        # call, or it finds nothing to resume and the pause then lands and sticks.
+        self._eval_lock = threading.Lock()
         self._pause_timer = None
         self._pending_pa = None
         self._acted_pa = None
@@ -441,7 +446,8 @@ class CECMonitor(xbmc.Monitor):
 
         # Speaker-wake boost and mute-while-TV-off state. _wake_lock is the single lock for
         # every mute/volume change this add-on makes. Lock order: never take _bus_lock while
-        # holding _wake_lock or the other way round (no nested locks anywhere).
+        # holding _wake_lock or the other way round (no nested locks anywhere, except under
+        # _eval_lock, which nothing takes while holding another lock).
         self._wake_lock = threading.Lock()
         self._wake_thread = None
         self._wake_until = None
@@ -538,8 +544,21 @@ class CECMonitor(xbmc.Monitor):
 
     # --------------------------------------------------------------- transmit/fire
     def _reap(self):
+        """Drop finished cec-ctl processes; a non-zero exit is logged (cec-ctl returns the
+        error code), so 'the TV didn't react' can be read in the log."""
+        failed = []
         with self._procs_lock:
-            self._procs = [p for p in self._procs if p.poll() is None]
+            running = []
+            for proc, label in self._procs:
+                code = proc.poll()
+                if code is None:
+                    running.append((proc, label))
+                elif code != 0:
+                    failed.append((label, code))
+            self._procs = running
+        for label, code in failed:
+            self._log("{0}: cec-ctl failed (exit {1})".format(label.strip(), code),
+                      xbmc.LOGWARNING, force=True)
 
     def _fire(self, cmd_key, label):
         cmd = self.cmds.get(cmd_key)
@@ -555,7 +574,7 @@ class CECMonitor(xbmc.Monitor):
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, close_fds=True)
             with self._procs_lock:
-                self._procs.append(proc)
+                self._procs.append((proc, label))
             self._log(label)
         except Exception as exc:
             self._log("{0} failed: {1}".format(label, exc), xbmc.LOGERROR, force=True)
@@ -697,6 +716,12 @@ class CECMonitor(xbmc.Monitor):
         if audio_only:
             self._music_seen_at = now
         if tv is not False:
+            if tv and self._off_prev_pa is not None \
+                    and len(self._off_rechecks) == len(_TV_OFF_RECHECK_S):
+                # The TV proved it is on before the +3 s re-check ran (a late power report,
+                # or a check another TV message asked for): the same wrong "off" that
+                # re-check would have undone.
+                self._undo_wrong_off()
             self._off_rechecks = []
             if displayed == _DISPLAY_OFF and tv and tv_on_at is not None \
                     and now - tv_on_at >= _LEFTOVER_OFF_S:
@@ -982,15 +1007,19 @@ class CECMonitor(xbmc.Monitor):
         forwarded with these). --no-rc-passthrough stops the kernel from also turning
         the keys into keyboard events, which Kodi would read on top of our buttons."""
         try:
-            subprocess.run([CEC_CTL, "-d", self.cec_device, "--playback",
-                            "--osd-name", _OSD_NAME, "--no-rc-passthrough",
-                            "--rc-src-dev-root", "--rc-src-dev-setup", "--rc-src-contents",
-                            "--rc-src-media-top", "--rc-src-media-context"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=5)
+            result = subprocess.run(
+                [CEC_CTL, "-d", self.cec_device, "--playback",
+                 "--osd-name", _OSD_NAME, "--no-rc-passthrough",
+                 "--rc-src-dev-root", "--rc-src-dev-setup", "--rc-src-contents",
+                 "--rc-src-media-top", "--rc-src-media-context"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
         except Exception as exc:
             self._log("adapter configure (cec-ctl --playback) failed: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
+            return
+        if result.returncode != 0:
+            self._log("adapter configure (cec-ctl --playback) failed (exit {0})".format(
+                result.returncode), xbmc.LOGWARNING, force=True)
 
     def _assert_phys_addr(self, fd):
         try:
@@ -1184,56 +1213,70 @@ class CECMonitor(xbmc.Monitor):
         with self._state_lock:
             if self._probe_thread is not None and self._probe_thread.is_alive():
                 return
-            self._probe_stop.clear()
+            # Each loop gets its own stop event: a new start can never revive an old loop
+            # that is still finishing its last wait.
+            stop = threading.Event()
+            self._probe_stop = stop
             self._probe_thread = threading.Thread(
-                target=self._periodic_probe_loop, daemon=True)
+                target=self._periodic_probe_loop, args=(stop,), daemon=True)
             self._probe_thread.start()
         self._log("periodic probe loop started (every {0}s)".format(
             self.standby_periodic_probe_s))
 
     def _stop_probe_loop(self):
+        """Signal the loop and return at once (often on Kodi's callback thread, e.g. when the
+        screensaver closes and the TV must wake): the loop ends within a 1 s wait slice."""
         with self._state_lock:
             thread = self._probe_thread
             self._probe_thread = None
             self._probe_stop.set()
-        if thread is not None and thread.is_alive() \
-                and thread is not threading.current_thread():
-            thread.join(timeout=2)
-            self._log("periodic probe loop stopped")
+        if thread is not None and thread.is_alive():
+            self._log("periodic probe loop stopping")
 
-    def _periodic_probe_loop(self):
+    def _probe_wait(self, stop, seconds):
+        """Sleep up to `seconds` in 1 s slices: Kodi's waitForAbort can't be woken by our stop
+        event. True = the loop was stopped or Kodi is shutting down."""
+        end = time.monotonic() + seconds
+        while not stop.is_set():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self.waitForAbort(min(1.0, remaining)):
+                return True
+        return True
+
+    def _periodic_probe_loop(self, stop):
         # Rounds are skipped while the TV is believed off (nobody would answer for it); checked
         # every round, since the TV may come on during the countdown.
         try:
             if not self._tv_believed_off():
-                self._probe_active_source()
+                self._probe_active_source(stop=stop)
         except Exception as exc:
             self._log("periodic probe exception: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
-        while not self._probe_stop.is_set():
+        while not stop.is_set():
             interval = max(1, int(self.standby_periodic_probe_s))
-            if self.waitForAbort(interval):
-                return
-            if self._probe_stop.is_set():
+            if self._probe_wait(stop, interval):
                 return
             if self._tv_believed_off():
                 self._log("periodic probe skipped: the TV is off", xbmc.LOGDEBUG)
                 continue
             try:
-                self._probe_active_source()
+                self._probe_active_source(stop=stop)
             except Exception as exc:
                 self._log("periodic probe exception: {0}".format(exc),
                           xbmc.LOGWARNING, force=True)
 
-    def _probe_active_source(self, budget_s=_PROBE_BUDGET_S):
+    def _probe_active_source(self, budget_s=_PROBE_BUDGET_S, stop=None):
         """Broadcast REQUEST_ACTIVE_SOURCE; the active source (if any) replies and
         the follower records it. Best-effort: confirms 'another source is active'
-        reliably; cannot positively confirm us (nobody answers for Kodi)."""
+        reliably; cannot positively confirm us (nobody answers for Kodi). stop: the
+        periodic loop's stop event (the wait ends early when it is set)."""
         probe_start = time.monotonic()
         self._fire("request_active_source", "probe: REQUEST_ACTIVE_SOURCE broadcast")
         deadline = probe_start + budget_s
         while time.monotonic() < deadline:
-            if self.waitForAbort(_PROBE_POLL_S):
+            if self.waitForAbort(_PROBE_POLL_S) or (stop is not None and stop.is_set()):
                 return
             with self._bus_lock:
                 last_at = self._bus_pa_at
@@ -1488,23 +1531,24 @@ class CECMonitor(xbmc.Monitor):
             self._pause_timer.start()
 
     def _pause_eval(self):
-        with self._pause_lock:
-            pa_str = self._pending_pa
-            if pa_str == self._acted_pa:
+        with self._eval_lock:
+            with self._pause_lock:
+                pa_str = self._pending_pa
+                if pa_str == self._acted_pa:
+                    return
+                self._acted_pa = pa_str
+            if self._stopping:
                 return
-            self._acted_pa = pa_str
-        if self._stopping:
-            return
-        try:
-            if pa_str == self.phys_addr:
-                self._maybe_resume()
-            elif pa_str == _DISPLAY_OFF:
-                self._tv_off_stage1()
-            elif pa_str is not None:
-                self._maybe_pause(pa_str)
-        except Exception as exc:
-            self._log("pause/resume eval failed: {0}".format(exc),
-                      xbmc.LOGWARNING, force=True)
+            try:
+                if pa_str == self.phys_addr:
+                    self._maybe_resume()
+                elif pa_str == _DISPLAY_OFF:
+                    self._tv_off_stage1()
+                elif pa_str is not None:
+                    self._maybe_pause(pa_str)
+            except Exception as exc:
+                self._log("pause/resume eval failed: {0}".format(exc),
+                          xbmc.LOGWARNING, force=True)
 
     def _maybe_pause(self, pa_str):
         """The TV switched to another input (pause timer thread)."""
@@ -1628,6 +1672,9 @@ class CECMonitor(xbmc.Monitor):
         what plays; a stream that can't be paused keeps playing until stage 2."""
         if self._tv_off_blocked():
             return
+        if not self._tv_believed_off():
+            self._log("the TV is on again -> not pausing", xbmc.LOGDEBUG)
+            return  # a late answer proved it on during the debounce: nothing to pause
         item = self._video_item()
         if item is None or item.paused:
             return
@@ -1724,7 +1771,8 @@ class CECMonitor(xbmc.Monitor):
         return True
 
     def _undo_wrong_off(self):
-        """Watchdog: the +3 s re-check after an acting "off" verdict found the TV on, with no
+        """Watchdog: the TV proved it is on by the +3 s re-check after an acting "off" verdict
+        (that re-check's probe, or a late power report / requested check before it), with no
         input message since. The TV never went off: put its input back, which resumes our
         pause (when the input was Kodi's). Later than that, a real off-and-on is plausible
         (the TV boots for 1-6 s) and its own messages decide."""

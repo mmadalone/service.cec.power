@@ -2,6 +2,8 @@
 import re
 import xml.etree.ElementTree as ET
 
+import pytest
+
 from conftest import DEFAULT_SETTINGS, ROOT
 
 SETTINGS = ROOT / "resources" / "settings.xml"
@@ -22,9 +24,11 @@ def test_tv_off_choices():
         assert values == [str(v) for v in range(count)]
 
 
-def test_resume_setting_shows_whenever_a_tv_off_choice_can_pause():
+@pytest.mark.parametrize("sid", ["pause_resume_on_return", "input_switch_debounce_ms"])
+def test_shown_whenever_a_tv_off_choice_can_pause(sid):
+    # Both also govern the TV-off pause and the return to Kodi since 0.9.0.
     conditions = {(c.get("setting"), c.get("operator"), c.text)
-                  for c in settings()["pause_resume_on_return"].iter("condition")}
+                  for c in settings()[sid].iter("condition")}
     assert conditions == {("pause_on_input_switch", "is", "true"),
                           ("tv_off_video", "!is", "0"), ("tv_off_livetv", "!is", "0")}
 

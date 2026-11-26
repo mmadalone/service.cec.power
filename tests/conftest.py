@@ -434,6 +434,8 @@ class FakeSubprocess(types.SimpleNamespace):
         self._inflight = 0
         self.max_inflight = 0
         self._lock = threading.Lock()
+        self.popen_exit = 0              # exit code of the next fire-and-forget commands
+        self.run_exit = 0                # exit code of non-probe subprocess.run calls
 
     def run(self, cmd, **kwargs):
         with self._lock:
@@ -444,14 +446,14 @@ class FakeSubprocess(types.SimpleNamespace):
             if "--give-device-power-status" in cmd:
                 timeout = int(cmd[cmd.index("--timeout") + 1])
                 return types.SimpleNamespace(stdout=self.tv.output(timeout), returncode=0)
-            return types.SimpleNamespace(stdout="", returncode=0)
+            return types.SimpleNamespace(stdout="", returncode=self.run_exit)
         finally:
             with self._lock:
                 self._inflight -= 1
 
     def Popen(self, cmd, **kwargs):  # noqa: N802 (subprocess API)
         self.popens.append(list(cmd))
-        return types.SimpleNamespace(poll=lambda: 0)
+        return types.SimpleNamespace(poll=lambda code=self.popen_exit: code)
 
     def popen_args(self):
         return [" ".join(cmd[3:]) for cmd in self.popens]
@@ -676,6 +678,7 @@ class Env:
         # the shared fake clock (a probe loop advances it 60 s per wait): record them instead.
         # Tests call _evaluate_and_fire_standby / _periodic_probe_loop themselves.
         self.standby_schedules = []
+        self.real_start_probe_loop = cls._start_probe_loop
         self.monkeypatch.setattr(cls, "_schedule_standby",
                                  lambda self_, delay: self.standby_schedules.append(delay))
         self.monkeypatch.setattr(cls, "_start_probe_loop", lambda self_: None)

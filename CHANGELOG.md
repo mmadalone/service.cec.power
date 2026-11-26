@@ -9,9 +9,11 @@ JSON-RPC, unaffected).
 
 ## Status: v0.9.0 — pause or stop on TV-off (videos / live TV), leaner add-on (2026-11-26)
 
-Offline harness in `tests/` (264 checks; 47 planted bugs, each caught, plus one that can't
+Offline harness in `tests/` (276 checks; 56 planted bugs, each caught, plus one that can't
 change a result). One adversarial review (4 lenses, each finding re-checked by a verifier)
-found 10 issues, fixed below; on-device verification pending.
+found 10 issues, fixed below. An audit per the project rules followed: pylint, ruff, branch
+coverage (84 %), and searches for risky patterns. It found 7 issues; 5 are fixed below and 2,
+plus a minor one, are listed under Known limits. On-device verification pending.
 
 Why: you wanted to choose between pausing and stopping, separately for videos and live TV.
 A paused live channel keeps streaming: a paused Movistar+ channel keeps its plugin, session,
@@ -39,8 +41,11 @@ the add-on's own memory and process use.
     probe started, no wake of ours within 8 s, and no input change. A booting TV routes to Kodi
     before it answers power queries.
   - Playback started later while the TV is off is only paused, as before. A wrong "off" is
-    undone by the +3 s re-check (the previous input comes back, so the pause is resumed), and
-    nothing is stopped before it.
+    undone by the +3 s re-check: the previous input comes back, and nothing is stopped before
+    it. If that input is Kodi's and "Resume when the TV switches back to Kodi" is on (the
+    default), the pause is resumed.
+  - Pause and resume decisions now run one at a time, so a return to Kodi can't overtake a
+    pause that is still in progress (review of the audit fixes).
 - **Commands**: JSON-RPC `Player.PlayPause {play: false/true}` (safe to repeat; releases
   Python's lock; also used for input-switch pausing), `Player.Stop` and
   `Player.Open {channelid}`. The old `xbmc.Player().pause()` toggle held the lock.
@@ -62,6 +67,20 @@ the add-on's own memory and process use.
   - The add-on's stale pause is forgotten when new playback starts.
   - A stream that can't pause is no longer recorded as paused by the add-on.
   - "Resume when the TV switches back to Kodi" is now shown whenever a TV-off choice can pause.
+    The same goes for the input-switch delay, which since 0.9.0 also delays the TV-off pause and
+    the return.
+  - A wrong "off" is also undone when the TV proves it is on before the +3 s re-check: a late
+    power report, or a check that another TV message asked for. The pause step skips pausing
+    once the TV is known to be on (audit).
+- **Older issues fixed by the audit**:
+  - Coming back during the screensaver's standby countdown no longer delays the TV wake by 2 s.
+    Stopping the countdown's helper used to wait for it while it sat in a 60 s Kodi wait. Each
+    helper now has its own stop signal and waits in 1 s steps, so an old one can no longer come
+    back to life next to a new one. (Since 0.7.0.)
+  - A cec-ctl command that fails (wake, standby, power answer, adapter set-up) is now logged
+    with its exit code. Before, the log read as if it had worked.
+  - The gaming-mode label now lists what it suspends: TV standby, pausing and stopping, and
+    tune-in.
 
 **Leaner add-on** (measured offline: the add-on is ~4.4–9 MB of Kodi's ~1.2 GB and doesn't
 leak):
@@ -96,12 +115,23 @@ Behaviour changes for existing features:
 - After the add-on's own stop under the screensaver, the TV stays off.
 - A Programs launch opens the settings.
 - TV checks no longer start `cec-ctl`.
+- A TV-remote key now also tells the add-on that Kodi's input is shown when the input is
+  unknown, for example right after a Kodi restart. So the screensaver standby can fire after a
+  restart once a TV-remote key was pressed. Before, it was skipped (`SUPPRESS_UNKNOWN`) until an
+  input message arrived. The TV only sends its keys to the input it shows, so this is positive
+  evidence.
 
 Known limits:
 - A live stream started outside the TV guide counts as video.
 - After a wrong "off" verdict with no reply at the +3 s re-check, a paused video waits for the
   TV's own messages, as before.
 - A remembered channel is tuned in even if the TV comes back hours later. That is intended.
+- From the audit, not fixed:
+  - If Kodi's own CEC Adapter was on at start (for example after a Kodi update) and you switch
+    it off as the add-on asks, mute-while-TV-off stays off until Kodi restarts.
+  - The "Physical address" setting is not compared with the real HDMI address. Moving the cable
+    or adding a soundbar silently swaps the input logic. Check the setting after such changes.
+  - Changing the expert "CEC device" setting fully applies only after a Kodi restart.
 
 ## Status: v0.8.0 — mute Kodi while the TV is off (2026-11-26)
 

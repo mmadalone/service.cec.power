@@ -139,3 +139,27 @@ def test_volume_changed_during_the_boost_is_kept(env):
     with mon._wake_lock:
         mon._finish_speaker_wake()
     assert env.kodi.volume == 70
+
+
+# ------------------------------------------------------------------- failed commands
+def test_a_failed_tv_command_is_logged(env):
+    mon = env.start()
+    env.sub.popen_exit = 1                          # e.g. the adapter lost its address
+    mon._wake_tv("screensaver dismissed -> TV wake")
+    mon._reap()
+    assert "screensaver dismissed -> TV wake: cec-ctl failed (exit 1)" in env.log_text()
+    assert mon._procs == []
+
+
+def test_commands_that_work_log_nothing_extra(env):
+    mon = env.start()
+    mon._wake_tv("screensaver dismissed -> TV wake")
+    mon._reap()
+    assert "cec-ctl failed" not in env.log_text() and mon._procs == []
+
+
+def test_a_failed_adapter_setup_is_logged(env):
+    mon = env.start()
+    env.sub.run_exit = 2
+    mon._configure_adapter()
+    assert "adapter configure (cec-ctl --playback) failed (exit 2)" in env.log_text()

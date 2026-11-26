@@ -1,6 +1,9 @@
 """0.9.0 TV-off action: per-kind choices (videos / live TV), pause at the verdict, stop at the
 re-checks, tune in again on return, the wrong-"off" undo, the screensaver token, and the
 return path / leftover-"off" fixes."""
+import threading
+import time
+
 import pytest
 
 KEEP, PAUSE, STOP, STOP_RETUNE = 0, 1, 2, 3
@@ -242,10 +245,10 @@ def test_no_undo_when_the_previous_input_was_unknown(env):
     mon._tv_power = True                            # input never reported
     env.play_video()
     env.tv.script = ["silent", "silent"]
-    env.run(10)
-    env.join_pause_timer()
-    assert mon._displayed_pa == "off"
-    recheck(env)
+    env.step()                                      # the verdict (slow check, due at once)
+    env.join_pause_timer()                          # stage 1: paused
+    assert mon._displayed_pa == "off" and env.kodi.infobools["Player.Paused"] is True
+    recheck(env)                                    # +3 s: the TV answers
     assert mon._tv_power is True and mon._displayed_pa == "off"
     assert env.kodi.infobools["Player.Paused"] is True
 
@@ -620,3 +623,98 @@ def test_a_stream_that_ended_before_the_stop_leaves_nothing_behind(env, monkeypa
     recheck(env)
     assert env.kodi.stop_calls == 0 and mon._retune_channel is None
     assert mon._own_stop_token is None
+
+
+# ------------------------------------------------------------------ audit fixes (0.9.0)
+def test_late_power_report_before_the_pause_means_no_pause(env):
+    mon = tv_on_showing_kodi(env)
+    env.play_live()
+    env.tv.power = "silent"
+    env.step()                                      # the verdict: stage 1 scheduled
+    assert mon._tv_power is False
+    env.tv.power = "on"
+    env.bus(0, 4, 0x90, 0x00)                       # the TV's late answer to a probe
+    env.step(0.1)                                   # the next watchdog pass
+    env.join_pause_timer()
+    assert env.kodi.pauses == 0 and env.kodi.infobools["Player.Paused"] is False
+    assert mon._displayed_pa == "1.0.0.0" and "it never went off" in env.log_text()
+
+
+def test_late_power_report_after_the_pause_resumes(env):
+    mon = tv_on_showing_kodi(env)
+    env.play_video()
+    tv_turns_off(env)                               # paused
+    assert env.kodi.infobools["Player.Paused"] is True
+    env.tv.power = "on"
+    env.bus(0, 4, 0x90, 0x00)                       # late answer, 1 s before the re-check
+    env.step(0.1)
+    env.join_pause_timer()
+    assert env.kodi.infobools["Player.Paused"] is False
+    assert mon._displayed_pa == "1.0.0.0" and "it never went off" in env.log_text()
+
+
+def test_check_asked_by_another_tv_message_undoes_the_wrong_off(env):
+    tv_on_showing_kodi(env)
+    env.play_video()
+    tv_turns_off(env)                               # paused
+    env.tv.power = "on"
+    env.bus(0, 15, 0x85)                            # <Request Active Source> from the TV
+    env.step(0.5)                                   # the check it asked for finds the TV on
+    env.step(0.5)                                   # ... and the next pass undoes the "off"
+    env.join_pause_timer()
+    assert env.kodi.infobools["Player.Paused"] is False and env.kodi.stops == 0
+    assert "it never went off" in env.log_text()
+
+
+def test_tv_on_after_the_3s_recheck_is_left_to_the_tv(env):
+    mon = tv_on_showing_kodi(env)
+    env.play_video()
+    tv_turns_off(env)
+    recheck(env)                                    # +3 s: still off (pause stays)
+    env.tv.power = "on"
+    env.bus(0, 4, 0x90, 0x00)                       # on again later: not a wrong "off"
+    env.step(0.1)
+    env.join_pause_timer()
+    assert env.kodi.infobools["Player.Paused"] is True and mon._displayed_pa == "off"
+
+
+def test_stage1_never_pauses_once_the_tv_is_known_on(env):
+    mon = tv_on_showing_kodi(env)
+    env.play_live()
+    env.tv.power = "silent"
+    env.step()                                      # the verdict: stage 1 scheduled (0.4 s)
+    mon._stop_pause_timer()                         # hold it back ...
+    env.bus(0, 4, 0x90, 0x00)                       # ... while the TV's late answer arrives
+    assert mon._tv_power is True
+    mon._pause_eval()                               # stage 1 runs before the next watchdog pass
+    assert env.kodi.pauses == 0 and env.kodi.infobools["Player.Paused"] is False
+
+
+def test_a_return_never_overtakes_a_pause_in_progress(env, monkeypatch):
+    mon = tv_on_showing_kodi(env, input_switch_debounce_ms=0)
+    env.play_video()
+    real = env.kodi.jsonrpc
+    injected = []
+
+    def late_answer_during_the_pause(request):
+        # The TV's late answer and one watchdog pass happen while Kodi is still pausing.
+        if '"Player.PlayPause"' in request and '"play": false' in request and not injected:
+            injected.append(threading.current_thread())       # stage 1's timer thread
+            env.bus(0, 4, 0x90, 0x00)
+            env.step(0.1)                           # undo -> "back to Kodi" evaluation starts
+            # Give that evaluation every chance to overtake the pause (bounded: with the
+            # one-at-a-time rule it waits for this pause and the join times out).
+            mon._pause_timer.join(0.5)
+        return real(request)
+
+    monkeypatch.setattr(env.kodi, "jsonrpc", late_answer_during_the_pause)
+    env.tv.power = "silent"
+    env.step()                                      # the verdict: stage 1 starts at once
+    deadline = time.monotonic() + 3
+    while not injected and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert injected
+    injected[0].join(3)                             # stage 1 (the pause) has finished ...
+    env.join_pause_timer()                          # ... and so has the return evaluation
+    assert mon._tv_power is True and mon._displayed_pa == "1.0.0.0"
+    assert env.kodi.infobools["Player.Paused"] is False      # paused, then resumed
