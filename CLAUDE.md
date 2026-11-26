@@ -9,6 +9,7 @@ Kodi 21 service add-on: HDMI-CEC for a Raspberry Pi 5. It handles TV standby and
   - `cec_common.py`: names shared with RunScript, and the RunScript handling.
   - `service_entry.py` / `script_entry.py`: tiny start files. Kodi compiles them at every start; the rest loads from cached bytecode.
 - **Engineering notes, Philips TV CEC quirks, version history:** `CHANGELOG.md`. Read the quirks before changing power or transmit logic.
+- **User and developer docs:** `README.md` and `docs/` (settings, how-it-works, troubleshooting, development). Every statement there must match the code; check it before each commit.
 - **Current state** (what is installed, pending live checks) and the review model rule: Claude Code memory for this folder (`MEMORY.md`, loaded at session start).
 
 ## Working rules
@@ -27,4 +28,5 @@ Kodi 21 service add-on: HDMI-CEC for a Raspberry Pi 5. It handles TV standby and
 
   Don't change the add-on's settings or turn it off and on between the copy and the start.
 - **Rollback:** `git archive <commit>` into a temporary folder and copy it back the same way. For ≤ 0.8.0 that includes the root `service.py`; delete `resources/lib`. Restart only after asking.
+- **Docs:** a change to behaviour, settings, log lines or timing updates `README.md` and `docs/` in the same commit. The repo is public: no personal details (names, hostnames, IPs, emails, providers).
 - **Reviews:** Fable only for plan reviews of risky changes and for code-review finders on the risky areas (threads and timing, TV-off logic, CEC kernel code). Opus for everything else. Details are in the memory note `review-model-rule.md`.

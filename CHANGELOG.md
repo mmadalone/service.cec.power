@@ -13,13 +13,15 @@ Offline harness in `tests/` (276 checks; 56 planted bugs, each caught, plus one 
 change a result). One adversarial review (4 lenses, each finding re-checked by a verifier)
 found 10 issues, fixed below. An audit per the project rules followed: pylint, ruff, branch
 coverage (84 %), and searches for risky patterns. It found 7 issues; 5 are fixed below and 2,
-plus a minor one, are listed under Known limits. On-device verification pending.
+plus a minor one, are listed under Known limits. On-device (2026-11-26): pause and resume, and
+stop and tune in again (two kinds of live TV, and a web stream that can't pause), work as
+described; the screensaver path and the Programs launch are still to check.
 
 Why: you wanted to choose between pausing and stopping, separately for videos and live TV.
-A paused live channel keeps streaming: a paused Movistar+ channel keeps its plugin, session,
-Widevine decoder and ~27 manifest fetches a minute running. Live TV also drifts behind its
-guide while paused, and the 7 direct web-stream channels very likely can't pause at all. And
-the add-on's own memory and process use.
+A paused live channel keeps streaming: a paused channel from a streaming-TV add-on keeps its
+plugin, session, Widevine decoder and ~27 manifest fetches a minute running. Live TV also
+drifts behind its guide while paused, and the 7 direct web-stream channels very likely can't
+pause at all. And the add-on's own memory and process use.
 
 - **When the TV is turned off** (new group in the settings, with the two mute settings):
   - `tv_off_video`, "Videos (films, episodes, recordings, replays)": keep playing / pause
@@ -40,7 +42,8 @@ the add-on's own memory and process use.
   - Before acting, the re-check re-applies the verdict's checks: the TV said nothing since the
     probe started, no wake of ours within 8 s, and no input change. A booting TV routes to Kodi
     before it answers power queries.
-  - Playback started later while the TV is off is only paused, as before. A wrong "off" is
+  - Playback started later while the TV is off is never stopped. It is paused only while Kodi's
+    input is still recorded as on screen (as before); otherwise it keeps playing. A wrong "off" is
     undone by the +3 s re-check: the previous input comes back, and nothing is stopped before
     it. If that input is Kodi's and "Resume when the TV switches back to Kodi" is on (the
     default), the pause is resumed.
@@ -59,7 +62,8 @@ the add-on's own memory and process use.
   screensaver, with the TV off, from waking the TV. Limit: until Kodi's screensaver starts
   again (~10 min), a UC Remote key can't wake the TV.
 - **Fixes**:
-  - TV-off actions and the resume on return no longer silently need "Pause on input switch".
+  - TV-off actions and the resume on return no longer silently need "Pause Kodi when the TV
+    switches to another input".
   - The "off" re-checks also run with the mute setting off.
   - A TV that comes back on without saying its input no longer disables the next TV-off
     action: the input becomes "unknown" after 10 s, and a TV remote key puts Kodi's input
@@ -67,8 +71,8 @@ the add-on's own memory and process use.
   - The add-on's stale pause is forgotten when new playback starts.
   - A stream that can't pause is no longer recorded as paused by the add-on.
   - "Resume when the TV switches back to Kodi" is now shown whenever a TV-off choice can pause.
-    The same goes for the input-switch delay, which since 0.9.0 also delays the TV-off pause and
-    the return.
+    The same goes for the input-switch delay, which also delays the TV-off pause and the return
+    (since 0.9.0 also with "Pause Kodi when the TV switches to another input" off).
   - A wrong "off" is also undone when the TV proves it is on before the +3 s re-check: a late
     power report, or a check that another TV message asked for. The pause step skips pausing
     once the TV is known to be on (audit).
@@ -78,7 +82,9 @@ the add-on's own memory and process use.
     helper now has its own stop signal and waits in 1 s steps, so an old one can no longer come
     back to life next to a new one. (Since 0.7.0.)
   - A cec-ctl command that fails (wake, standby, power answer, adapter set-up) is now logged
-    with its exit code. Before, the log read as if it had worked.
+    with its exit code. Before, the log read as if it had worked. (cec-ctl exits non-zero only
+    for problems like a device it can't open. An unconfigured adapter, a refused message, a
+    failed logical-address claim and a message nobody received all exit 0 and aren't logged.)
   - The gaming-mode label now lists what it suspends: TV standby, pausing and stopping, and
     tune-in.
 
@@ -131,7 +137,14 @@ Known limits:
     it off as the add-on asks, mute-while-TV-off stays off until Kodi restarts.
   - The "Physical address" setting is not compared with the real HDMI address. Moving the cable
     or adding a soundbar silently swaps the input logic. Check the setting after such changes.
-  - Changing the expert "CEC device" setting fully applies only after a Kodi restart.
+  - Changing the Advanced-level "CEC device" setting fully applies only after a Kodi restart.
+- Found 2026-11-26 while writing the docs, from the cec-ctl manual and source and the kernel
+  source, not yet checked on the TV (older than 0.9.0): the standby check's
+  `--request-active-source -n` doesn't work as meant. cec-ctl applies `-n` only to the
+  messages after it, so it waits up to 1 s for the reply itself, and the kernel gives the
+  first `<Active Source>` any device broadcasts in that second to cec-ctl only. So the
+  answer almost never reaches the add-on, and an unprompted `<Active Source>` (a console
+  switched on) is missed if it is the first in that second. See docs/how-it-works.md.
 
 ## Status: v0.8.0 — mute Kodi while the TV is off (2026-11-26)
 
@@ -281,9 +294,12 @@ Working & confirmed live:
    Standby" (`--to 15`). Controlled by the `standby_broadcast` advanced setting (default on).
    Note: broadcast standby powers off *all* CEC devices, so the `SUPPRESS_OTHER_ACTIVE`
    guard is what protects the console.
-2. **Sends no `<Standby>` when powered off** — it just goes CEC-quiet. (We removed the
+2. **Sent no `<Standby>` when powered off** (recorded at 0.6.4) — it just went CEC-quiet. (We removed the
    `OP_STANDBY`→pause handler; a `<Standby>` we *do* receive is the console dropping its
-   active-source claim and must NOT pause Kodi.)
+   active-source claim and must NOT pause Kodi.) *Update 2026-11-26:* that day's logs show the
+   TV (logical address 0) sending `<Standby>` before each of the add-on's 8 "off" verdicts,
+   0.9–2.3 s earlier. The add-on only brings a power check forward on it, so its behaviour
+   doesn't depend on it.
 3. **Keeps polling the Pi (`GIVE_DEVICE_POWER_STATUS`) even in standby**, so "TV is sending
    traffic" is NOT a usable "on" signal — must query explicitly.
 4. **ACKs CEC messages even when off** (CEC chip stays powered to receive wake), so ACK/NACK
