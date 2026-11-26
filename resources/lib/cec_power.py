@@ -102,6 +102,9 @@ _TV_KEY_ALIVE_S = 3
 # no "off" verdict this long after our own wake.
 _TV_WAKE_GRACE_S = 8
 _STANDBY_CONFIRM_S = 5        # after our own <Standby>, check that the TV went off
+# The screensaver's standby countdown skips its bus queries while the TV is believed off, and
+# its final standby only when a probe found the TV off this recently (else today's decision).
+_OFF_FRESH_S = 60
 
 # What happens to video / live TV when the TV goes off (settings tv_off_video, tv_off_livetv).
 # Stage 1, at the "off" verdict: every choice but "keep playing" pauses what plays. Stage 2, at
@@ -331,6 +334,7 @@ class CECMonitor(xbmc.Monitor):
         self._tv_power = None
         self._tv_on_epoch = 0
         self._tv_on_at = None           # when _tv_power last became True
+        self._off_confirmed_at = None   # last probe that found the TV off (verdict or check)
         self._tv_alive_at = None
         self._wake_sent_at = None
         self._probe_reqs = []           # requested probe times (monotonic), earliest first
@@ -706,6 +710,8 @@ class CECMonitor(xbmc.Monitor):
                 self._undo_wrong_off()
             return
         if tv is False and not pause_watch:
+            with self._bus_lock:
+                self._off_confirmed_at = time.monotonic()
             if recheck is not None and self._off_since is not None \
                     and started - self._off_since <= _STAGE2_WINDOW_S:
                 self._settle_tv_off()  # stage 2: still off a few seconds after the change
@@ -752,6 +758,7 @@ class CECMonitor(xbmc.Monitor):
             else:
                 prev_power = self._tv_power
                 self._tv_power = False
+                self._off_confirmed_at = now
                 prev_pa = self._displayed_pa
                 act = choice != _TV_OFF_KEEP and not paused and prev_pa != _DISPLAY_OFF
                 if act:
@@ -1023,8 +1030,11 @@ class CECMonitor(xbmc.Monitor):
             self._log("periodic probe loop stopped")
 
     def _periodic_probe_loop(self):
+        # Rounds are skipped while the TV is believed off (nobody would answer for it); checked
+        # every round, since the TV may come on during the countdown.
         try:
-            self._probe_active_source()
+            if not self._tv_believed_off():
+                self._probe_active_source()
         except Exception as exc:
             self._log("periodic probe exception: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
@@ -1034,6 +1044,9 @@ class CECMonitor(xbmc.Monitor):
                 return
             if self._probe_stop.is_set():
                 return
+            if self._tv_believed_off():
+                self._log("periodic probe skipped: the TV is off", xbmc.LOGDEBUG)
+                continue
             try:
                 self._probe_active_source()
             except Exception as exc:
@@ -1074,6 +1087,10 @@ class CECMonitor(xbmc.Monitor):
         if not xbmc.getCondVisibility("System.ScreenSaverActive"):
             self._log("standby decision: SUPPRESS_DEACTIVATED "
                       "(screensaver no longer active)")
+            return
+        if self._tv_off_confirmed_recently():
+            self._log("standby decision: SKIP_TV_OFF (a check found the TV off within {0}s)"
+                      .format(_OFF_FRESH_S), force=True)
             return
 
         if self.standby_only_if_active:
@@ -1248,6 +1265,11 @@ class CECMonitor(xbmc.Monitor):
     def _tv_believed_off(self):
         with self._bus_lock:
             return self._tv_power is False
+
+    def _tv_off_confirmed_recently(self):
+        with self._bus_lock:
+            at = self._off_confirmed_at if self._tv_power is False else None
+        return at is not None and time.monotonic() - at <= _OFF_FRESH_S
 
     def _music_keeps_tv_off_mode(self):
         """The user keeps music audible while the TV is off; music then doesn't turn it on."""

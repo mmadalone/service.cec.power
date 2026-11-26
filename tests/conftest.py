@@ -550,6 +550,13 @@ class Env:
         cls = self.svc.CECMonitor
         self.monkeypatch.setattr(cls, "_start_follower", lambda self_: None)
         self.monkeypatch.setattr(cls, "_start_power_watch", lambda self_: None)
+        # The screensaver's standby countdown and its probe loop are real threads that wait on
+        # the shared fake clock (a probe loop advances it 60 s per wait): record them instead.
+        # Tests call _evaluate_and_fire_standby / _periodic_probe_loop themselves.
+        self.standby_schedules = []
+        self.monkeypatch.setattr(cls, "_schedule_standby",
+                                 lambda self_, delay: self.standby_schedules.append(delay))
+        self.monkeypatch.setattr(cls, "_start_probe_loop", lambda self_: None)
         mon = cls()
         mon._bus_lock = OwnedLock()
         mon._pause_lock = OwnedLock()
