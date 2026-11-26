@@ -4,6 +4,7 @@ fake cec-ctl, and Kodi 21.3's volume/mute rules. Nothing here touches /dev/cec0 
 Run with a memory cap and a time limit, e.g.:
     (ulimit -v 3145728; timeout 240 python3 -m pytest -q tests)
 """
+import errno
 import importlib.util
 import json
 import os
@@ -13,6 +14,7 @@ import struct
 import subprocess as real_subprocess
 import sys
 import threading
+import time
 import types
 
 import pytest
@@ -297,12 +299,120 @@ class FakeTV:
         self.script = []
         self.probes = []   # timeout_ms of every probe
 
-    def output(self, timeout_ms):
-        self.probes.append(timeout_ms)
+    def next(self):
+        """The next probe's outcome (a CEC_OUTPUTS key)."""
         outcome = self.script.pop(0) if self.script else self.power
         if callable(outcome):
             outcome = outcome()
-        return CEC_OUTPUTS[outcome]
+        return outcome
+
+    def output(self, timeout_ms):
+        """cec-ctl's printout for the next probe (the cec-ctl fallback)."""
+        self.probes.append(timeout_ms)
+        return CEC_OUTPUTS[self.next()]
+
+
+# What the kernel leaves in struct cec_msg for each outcome (tx_status, rx_status, reply
+# message). None = no reply copied in; an int = the errno CEC_TRANSMIT fails with.
+KERNEL_RESULTS = {
+    "on": (0x01, 0x01, [0x04, 0x90, 0x00]),
+    "standby": (0x01, 0x01, [0x04, 0x90, 0x01]),
+    "to-on": (0x01, 0x01, [0x04, 0x90, 0x02]),
+    "to-standby": (0x01, 0x01, [0x04, 0x90, 0x03]),
+    "reserved": (0x01, 0x01, [0x04, 0x90, 0x04]),
+    "silent": (0x01, 0x02, None),
+    "silent-busy": (0x03, 0x02, None),
+    "nack": (0x24, 0x00, None),
+    "feature-abort": (0x01, 0x05, [0x04, 0x00, 0x8F, 0x00]),
+    "aborted": (0x40, 0x00, None),
+    "rx-aborted": (0x01, 0x08, None),
+    "arb-lost": (0x22, 0x00, None),
+    "enonet": errno.ENONET,
+    "unconfigured": None,          # CEC_ADAP_G_LOG_ADDRS reports no logical address
+}
+
+
+class FakeCecKernel:
+    """CEC_ADAP_G_LOG_ADDRS + CEC_TRANSMIT for the in-process power probe, answering from the
+    FakeTV's outcomes. Checks what the add-on sends and that every buffer has the size the
+    ioctl number encodes."""
+
+    G_LOG_ADDRS = 0x805C6103
+    TRANSMIT = 0xC0386105
+
+    def __init__(self, tv):
+        self.tv = tv
+        self.la = 4                      # Playback Device 1
+        self.fds = set()
+        self.next_fd = 100
+        self.opened = []                 # device paths
+        self.closed = 0
+        self.open_error = None           # errno for the next opens
+        self.errors = []                 # errnos for the next transmits
+        self.delay = 0.0                 # real seconds each transmit blocks
+        self.sent = []                   # (len, timeout, flags, msg bytes, reply) per transmit
+        self._pending = None
+        self._inflight = 0
+        self.max_inflight = 0
+        self._lock = threading.Lock()
+
+    def open(self, device):
+        if self.open_error:
+            raise OSError(self.open_error, os.strerror(self.open_error))
+        fd = self.next_fd
+        self.next_fd += 1
+        self.fds.add(fd)
+        self.opened.append(device)
+        return fd
+
+    def close(self, fd):
+        self.closed += 1
+        self.fds.discard(fd)
+
+    def ioctl(self, fd, request, buf):
+        if fd not in self.fds:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        assert isinstance(buf, bytearray)
+        assert len(buf) == (request >> 16) & 0x3FFF, "buffer size != the ioctl's size"
+        if request == self.G_LOG_ADDRS:
+            self._pending = self.tv.next()
+            buf[0:4] = b"\xff\xff\xff\xff"
+            if KERNEL_RESULTS[self._pending] is not None or self._pending == "enonet":
+                buf[0] = self.la
+                buf[7] = 1
+            return 0
+        if request != self.TRANSMIT:
+            raise OSError(errno.ENOTTY, os.strerror(errno.ENOTTY))
+        assert self._pending is not None, "CEC_TRANSMIT without reading the logical address"
+        with self._lock:
+            self._inflight += 1
+            self.max_inflight = max(self.max_inflight, self._inflight)
+        try:
+            length, timeout = struct.unpack_from("=II", buf, 16)
+            flags = struct.unpack_from("=I", buf, 28)[0]
+            self.sent.append((length, timeout, flags, bytes(buf[32:32 + length]), buf[48]))
+            self.tv.probes.append(timeout)
+            if self.delay:
+                time.sleep(self.delay)
+            outcome, self._pending = self._pending, None
+            if self.errors:
+                err = self.errors.pop(0)
+                raise OSError(err, os.strerror(err))
+            result = KERNEL_RESULTS[outcome]
+            if isinstance(result, int):
+                raise OSError(result, os.strerror(result))
+            tx_status, rx_status, reply = result
+            struct.pack_into("=QQ", buf, 0, 105513000000,
+                             105542000000 if rx_status else 0)   # 29 ms response
+            if reply is not None:
+                struct.pack_into("=I", buf, 16, len(reply))
+                buf[32:48] = bytes(reply) + bytes(16 - len(reply))
+            buf[49] = rx_status
+            buf[50] = tx_status
+            return 0
+        finally:
+            with self._lock:
+                self._inflight -= 1
 
 
 class FakeSubprocess(types.SimpleNamespace):
@@ -518,6 +628,7 @@ class Env:
         self.kodi.profile_dir = tmp_path / "profile"
         self.tv = FakeTV()
         self.sub = FakeSubprocess(self.tv)
+        self.kernel = FakeCecKernel(self.tv)
         for name, module in make_modules(self.kodi, self.clock).items():
             monkeypatch.setitem(sys.modules, name, module)
         # Every add-on module is loaded fresh for each test, against this test's fake Kodi
@@ -526,6 +637,11 @@ class Env:
         self.svc = load_module("cec_power", SERVICE_PY, monkeypatch)
         self.svc.time = types.SimpleNamespace(monotonic=self.clock.monotonic)
         self.svc.subprocess = self.sub
+        # The in-process power probe talks to the fake kernel (cec-ctl stays the fallback).
+        self.real_cec_open = self.svc._cec_open
+        self.svc._cec_open = self.kernel.open
+        self.svc._cec_ioctl = self.kernel.ioctl
+        self.svc._cec_close = self.kernel.close
         self.monkeypatch = monkeypatch
         self.mon = None
         self.player = None

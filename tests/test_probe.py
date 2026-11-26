@@ -1,4 +1,4 @@
-"""The TV power probe: cec-ctl printouts -> on / off / unknown."""
+"""The cec-ctl power probe (the fallback since 0.9.0): printouts -> on / off / unknown."""
 import pytest
 
 from conftest import CEC_OUTPUTS
@@ -30,6 +30,7 @@ def test_classify_handles_missing_output(env):
 
 def test_probe_command_line(env):
     mon = env.start()
+    mon._probe_fallback = True
     assert mon._probe_power(500) is True
     cmd = env.sub.runs[-1]
     assert cmd[0] == "/usr/bin/cec-ctl"
@@ -41,6 +42,7 @@ def test_probe_command_line(env):
 
 def test_probe_exception_is_unknown_not_on(env, monkeypatch):
     mon = env.start()
+    mon._probe_fallback = True
 
     def boom(*args, **kwargs):
         raise env.sub.TimeoutExpired(cmd="cec-ctl", timeout=4)
@@ -51,5 +53,6 @@ def test_probe_exception_is_unknown_not_on(env, monkeypatch):
 
 def test_probe_logs_details_only_when_verbose(env):
     mon = env.start(debug_logging=True)
+    mon._probe_fallback = True
     mon._probe_power(1000)
     assert "TV power probe (1000 ms): on, 29 ms" in env.log_text()

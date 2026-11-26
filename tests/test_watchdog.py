@@ -126,7 +126,7 @@ def test_only_one_probe_in_flight(env):
     learn_on(env)
     env.tv.power = "silent"
     env.run(40)
-    assert env.sub.max_inflight == 1
+    assert env.kernel.max_inflight == 1
 
 
 def test_probe_power_is_only_called_by_the_watchdog_pass(env):

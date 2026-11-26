@@ -29,12 +29,27 @@ CEC_S_MODE = 0x40046109            # _IOW('a', 9, __u32)
 CEC_G_MODE = 0x80046108           # _IOR('a', 8, __u32)
 CEC_RECEIVE = 0xC0386106          # _IOWR('a', 6, struct cec_msg)  (56 bytes)
 CEC_ADAP_G_PHYS_ADDR = 0x80026101  # _IOR('a', 1, __u16)
+CEC_TRANSMIT = 0xC0386105         # _IOWR('a', 5, struct cec_msg)  (56 bytes)
+CEC_ADAP_G_LOG_ADDRS = 0x805C6103  # _IOR('a', 3, struct cec_log_addrs)  (92 bytes)
 
-# struct cec_msg is 56 bytes; we only need: len @16 (__u32), timeout @20 (__u32),
-# msg[16] @32.
+# struct cec_msg is 56 bytes: tx_ts @0, rx_ts @8 (__u64 ns), len @16, timeout @20 (__u32),
+# flags @28 (__u32), msg[16] @32, reply @48, rx_status @49, tx_status @50 (__u8).
 _CEC_MSG_SIZE = 56
 _CEC_MSG_LEN_OFF = 16
 _CEC_MSG_OFF = 32
+_CEC_MSG_REPLY_OFF = 48
+_CEC_MSG_RX_STATUS_OFF = 49
+_CEC_MSG_TX_STATUS_OFF = 50
+# struct cec_log_addrs is 92 bytes: log_addr[4] @0, num_log_addrs @7.
+_CEC_LOG_ADDRS_SIZE = 92
+_CEC_LOG_ADDR_INVALID = 0xFF
+# tx_status / rx_status bits (linux/cec.h)
+_CEC_TX_STATUS_OK = 0x01
+_CEC_TX_STATUS_NACK = 0x04
+_CEC_TX_STATUS_MAX_RETRIES = 0x20
+_CEC_RX_STATUS_OK = 0x01
+_CEC_RX_STATUS_TIMEOUT = 0x02
+_CEC_RX_STATUS_FEATURE_ABORT = 0x04
 
 # Mode: act as a normal initiator AND the exclusive (non-passthrough) follower, so the
 # kernel keeps auto-answering core queries (OSD name, vendor ID, ...) while only we
@@ -249,6 +264,62 @@ def _classify_power_reply(out):
     return None
 
 
+def _cec_status_ok(tx_status, rx_status):
+    """linux/cec.h cec_msg_status_is_ok(): cec-ctl prints the status line only when false."""
+    if tx_status and not tx_status & _CEC_TX_STATUS_OK:
+        return False
+    if rx_status and not rx_status & _CEC_RX_STATUS_OK:
+        return False
+    if not tx_status and not rx_status:
+        return False
+    return not rx_status & _CEC_RX_STATUS_FEATURE_ABORT
+
+
+def _classify_power_msg(buf):
+    """The in-process probe's CEC_TRANSMIT result, read exactly as _classify_power_reply reads
+    cec-ctl's printout of the same struct (cec-ctl.cpp transmit block, cec-info.cpp
+    cec_status2s): a power-status reply decides; otherwise only a printed status line does.
+    The tests check both readings agree for every tx x rx x reply combination."""
+    tx_status = buf[_CEC_MSG_TX_STATUS_OFF]
+    rx_status = buf[_CEC_MSG_RX_STATUS_OFF]
+    length = struct.unpack_from("=I", buf, _CEC_MSG_LEN_OFF)[0]
+    msg = buf[_CEC_MSG_OFF:_CEC_MSG_OFF + min(length, 16)]
+    if rx_status & (_CEC_RX_STATUS_OK | _CEC_RX_STATUS_FEATURE_ABORT) and len(msg) >= 3 \
+            and msg[1] == OP_REPORT_POWER_STATUS:
+        if msg[2] in (0x00, 0x02):
+            return True
+        if msg[2] in (0x01, 0x03):
+            return False
+        return None
+    if _cec_status_ok(tx_status, rx_status):
+        return None  # cec-ctl prints no status line: nothing to read
+    if tx_status & _CEC_TX_STATUS_OK:
+        # "Tx, OK, ..., Rx, Timeout": the TV took the message but never answered.
+        return False if rx_status & _CEC_RX_STATUS_TIMEOUT \
+            and not rx_status & _CEC_RX_STATUS_OK else None
+    if tx_status & _CEC_TX_STATUS_NACK and tx_status & _CEC_TX_STATUS_MAX_RETRIES:
+        return False  # nothing acknowledged at address 0
+    return None
+
+
+# The in-process probe's kernel calls (the tests replace these three with a fake kernel).
+def _cec_open(device):
+    """A blocking handle of its own: CEC_TRANSMIT then waits for the reply. Never the
+    follower's handle, which is O_NONBLOCK (a transmit would return at once, unanswered).
+    Python opens it close-on-exec, so cec-ctl children don't inherit it."""
+    return os.open(device, os.O_RDWR)
+
+
+def _cec_ioctl(fd, request, buf):
+    # buf is a bytearray of at most 1 KB: CPython copies it and releases the GIL while the
+    # kernel blocks (fcntlmodule.c), so other add-ons keep running during the wait.
+    fcntl.ioctl(fd, request, buf, True)
+
+
+def _cec_close(fd):
+    os.close(fd)
+
+
 def _power_name(state):
     return {None: "unknown", True: "on", False: "off"}[state]
 
@@ -345,6 +416,11 @@ class CECMonitor(xbmc.Monitor):
         self._last_probe_at = None
         self._off_rechecks = []
         self._off_since = None          # last real change to "off" (stage 2 window start)
+        self._probe_fd = None           # the in-process probe's own blocking handle ...
+        self._probe_fd_dev = None       # ... and the device it was opened on
+        self._probe_fallback = False    # True after a programming error: cec-ctl probes
+        self._probe_einval = 0          # EINVALs in a row (a reconfigure race, or a bug)
+        self._probe_open_errno = None   # last open error (logged once per change)
         self._off_prev_pa = None        # the input an acting "off" verdict replaced (undo)
         self._unknown_streak = 0
         self._music_seen_at = None
@@ -586,18 +662,22 @@ class CECMonitor(xbmc.Monitor):
 
     def _power_watch_loop(self):
         # One pass a second, or at once when kicked. A pass is cheap in-process checks; the
-        # CEC bus is only touched when a probe is due.
-        while not self._power_watch_stop.is_set():
-            kicked = self._watch_kick.wait(_TV_WATCH_TICK_S)
-            if kicked:
-                self._watch_kick.clear()
-            if self._power_watch_stop.is_set() or self.abortRequested():
-                return
-            try:
-                self._power_watch_pass(kicked)
-            except Exception as exc:
-                self._log("power watchdog error: {0}".format(exc),
-                          xbmc.LOGWARNING, force=True)
+        # CEC bus is only touched when a probe is due. This thread alone owns the probe's
+        # handle, so it closes it on the way out.
+        try:
+            while not self._power_watch_stop.is_set():
+                kicked = self._watch_kick.wait(_TV_WATCH_TICK_S)
+                if kicked:
+                    self._watch_kick.clear()
+                if self._power_watch_stop.is_set() or self.abortRequested():
+                    return
+                try:
+                    self._power_watch_pass(kicked)
+                except Exception as exc:
+                    self._log("power watchdog error: {0}".format(exc),
+                              xbmc.LOGWARNING, force=True)
+        finally:
+            self._close_probe_fd()
 
     def _power_watch_pass(self, kicked):
         now = time.monotonic()
@@ -716,6 +796,8 @@ class CECMonitor(xbmc.Monitor):
                     and started - self._off_since <= _STAGE2_WINDOW_S:
                 self._settle_tv_off()  # stage 2: still off a few seconds after the change
             return  # still off
+        if self._power_watch_stop.is_set():
+            return  # stopping: no confirm probe (the kernel's wait can't be cut short)
         second = self._probe_power(_TV_CONFIRM_TIMEOUT_MS)
         if second is None:
             self._note_unknown_probe()
@@ -782,8 +864,97 @@ class CECMonitor(xbmc.Monitor):
             self._on_display_changed(prev_pa, _DISPLAY_OFF, "TV-off")
 
     def _probe_power(self, timeout_ms):
-        """Ask the TV for its power status. True = on, False = off, None = unknown (see
-        _classify_power_reply). -s skips cec-ctl's adapter info printout."""
+        """Ask the TV for its power status (watchdog thread only). True = on, False = off,
+        None = unknown. In-process (kernel CEC_TRANSMIT) unless that hit a programming error,
+        then through cec-ctl, as before 0.9.0."""
+        if self._probe_fallback:
+            return self._probe_power_cec_ctl(timeout_ms)
+        return self._probe_power_inprocess(timeout_ms)
+
+    def _probe_power_inprocess(self, timeout_ms):
+        """What 'cec-ctl -s --to 0 --give-device-power-status --timeout N' does: read our
+        logical address (none: unconfigured, no transmit), then one blocking transmit of
+        <Give Device Power Status> waiting for <Report Power Status>, flags 0 (a reply is not
+        copied to the follower, so it isn't taken for TV traffic)."""
+        fd = self._probe_handle()
+        if fd is None:
+            return None
+        laddrs = bytearray(_CEC_LOG_ADDRS_SIZE)
+        msg = bytearray(_CEC_MSG_SIZE)
+        try:
+            _cec_ioctl(fd, CEC_ADAP_G_LOG_ADDRS, laddrs)
+            if laddrs[7] == 0 or laddrs[0] == _CEC_LOG_ADDR_INVALID:
+                self._log("TV power probe: adapter unconfigured", xbmc.LOGDEBUG)
+                return None
+            struct.pack_into("=II", msg, _CEC_MSG_LEN_OFF, 2, timeout_ms)
+            msg[_CEC_MSG_OFF] = ((laddrs[0] & 0xF) << 4) | _LA_TV
+            msg[_CEC_MSG_OFF + 1] = OP_GIVE_DEVICE_POWER_STATUS
+            msg[_CEC_MSG_REPLY_OFF] = OP_REPORT_POWER_STATUS
+            _cec_ioctl(fd, CEC_TRANSMIT, msg)
+        except OSError as exc:
+            return self._probe_failed(exc)
+        self._probe_einval = 0
+        result = _classify_power_msg(msg)
+        if self.debug:
+            tx_ts, rx_ts = struct.unpack_from("=QQ", msg, 0)
+            self._log("TV power probe ({0} ms, in-process): {1}{2} (tx 0x{3:02x} rx 0x{4:02x})"
+                      .format(timeout_ms, _power_name(result),
+                              ", {0} ms".format((rx_ts - tx_ts) // 1000000)
+                              if rx_ts > tx_ts else "",
+                              msg[_CEC_MSG_TX_STATUS_OFF], msg[_CEC_MSG_RX_STATUS_OFF]),
+                      xbmc.LOGDEBUG)
+        return result
+
+    def _probe_handle(self):
+        """The probe's own handle (watchdog thread), (re)opened on first use, after a device
+        error or a change of the device setting."""
+        device = self.cec_device
+        if self._probe_fd is not None and self._probe_fd_dev != device:
+            self._close_probe_fd()
+        if self._probe_fd is None:
+            try:
+                self._probe_fd = _cec_open(device)
+            except OSError as exc:
+                if exc.errno != self._probe_open_errno:
+                    self._probe_open_errno = exc.errno
+                    self._log("TV power probe: cannot open {0}: {1}".format(device, exc),
+                              xbmc.LOGWARNING, force=True)
+                return None
+            self._probe_fd_dev = device
+            self._probe_open_errno = None
+            self._log("TV power probes run in-process on {0}".format(device), force=True)
+        return self._probe_fd
+
+    def _close_probe_fd(self):
+        fd, self._probe_fd = self._probe_fd, None
+        if fd is not None:
+            try:
+                _cec_close(fd)
+            except OSError:
+                pass
+
+    def _probe_failed(self, exc):
+        """A kernel call failed: unknown, as when cec-ctl's transmit fails. ENOTTY / EFAULT,
+        or EINVAL three times in a row, mean the request itself is wrong for this kernel: log
+        it once and use cec-ctl from now on. EINVAL alone is also a reconfigure race (our
+        logical address changed between the two calls)."""
+        err = exc.errno
+        if err == errno.EINVAL:
+            self._probe_einval += 1
+        if err in (errno.ENOTTY, errno.EFAULT) or self._probe_einval >= 3:
+            self._probe_fallback = True
+            self._close_probe_fd()
+            self._log("in-process TV power probe failed ({0}) -> using cec-ctl from now on"
+                      .format(exc), xbmc.LOGERROR, force=True)
+            return None
+        if err in (errno.ENODEV, errno.EBADF, errno.EIO):
+            self._close_probe_fd()  # the device went away: reopen at the next probe
+        self._log("TV power probe: {0}".format(exc), xbmc.LOGDEBUG)
+        return None
+
+    def _probe_power_cec_ctl(self, timeout_ms):
+        """The cec-ctl probe (before 0.9.0, now the fallback): see _classify_power_reply.
+        -s skips cec-ctl's adapter info printout."""
         try:
             out = subprocess.run(
                 [CEC_CTL, "-d", self.cec_device, "-s", "--to", "0",
