@@ -794,7 +794,8 @@ class CECMonitor(xbmc.Monitor):
                 self._off_confirmed_at = time.monotonic()
             if recheck is not None and self._off_since is not None \
                     and started - self._off_since <= _STAGE2_WINDOW_S:
-                self._settle_tv_off()  # stage 2: still off a few seconds after the change
+                # stage 2: still off a few seconds after the change
+                self._settle_tv_off(started, displayed_at)
             return  # still off
         if self._power_watch_stop.is_set():
             return  # stopping: no confirm probe (the kernel's wait can't be cut short)
@@ -1599,6 +1600,8 @@ class CECMonitor(xbmc.Monitor):
         """Stop through JSON-RPC. retune: tune this live channel in again when the TV is back
         on Kodi. Kodi's stop closes the screensaver: with the TV off that close is ours, so
         onScreensaverDeactivated must not wake the TV for it (one-shot token)."""
+        if not xbmc.getCondVisibility("Player.HasVideo"):
+            return  # it ended meanwhile (Kodi would still accept the stop): nothing to do
         channel = item.channel if retune else None
         with self._pause_lock:
             self._retune_channel = channel
@@ -1638,11 +1641,18 @@ class CECMonitor(xbmc.Monitor):
             self._log("TV off, but {0} can't be paused -> stopping it if the TV is still off "
                       "in a few seconds".format(self._item_name(item)), force=True)
 
-    def _settle_tv_off(self):
+    def _settle_tv_off(self, started, displayed_at):
         """Stage 2 (watchdog): a re-check a few seconds after a real change to "off" still
         finds the TV off. The stop choices stop the video, paused or not; anything that
-        started since the verdict (PseudoTV's next programme) gets its choice too."""
+        started since the verdict (PseudoTV's next programme) gets its choice too. The probe
+        only proves silence: the verdict's checks run again first (_stage2_veto)."""
         if self._tv_off_blocked():
+            return
+        with self._bus_lock:
+            reason = self._stage2_veto(started, displayed_at, time.monotonic())
+        if reason:
+            self._log("still no power-status reply, but {0} -> leaving playback alone"
+                      .format(reason), force=True)
             return
         item = self._video_item()
         if item is None:
@@ -1653,8 +1663,9 @@ class CECMonitor(xbmc.Monitor):
         if choice == _TV_OFF_PAUSE:
             if item.paused:
                 return
+            if not self._mark_tv_off_acted(started, displayed_at):
+                return
             if self._pause_player(item):
-                self._mark_tv_off_acted()
                 self._we_paused = True
                 self._log("TV still off -> paused {0}".format(self._item_name(item)),
                           force=True)
@@ -1662,24 +1673,55 @@ class CECMonitor(xbmc.Monitor):
             retune = item.live  # can't pause: stop instead, live TV tunes in again on return
         else:
             retune = item.live and choice == _TV_OFF_STOP_RETUNE
-        self._mark_tv_off_acted()
+            if not self._mark_tv_off_acted(started, displayed_at):
+                return
         self._stop_player(item, retune)
 
-    def _mark_tv_off_acted(self):
-        """Stage 2 acted on video the verdict left alone (it started afterwards): record the
-        input as "off" like the verdict would have, so the return to Kodi resumes / tunes in."""
+    def _stage2_veto(self, started, displayed_at, now):
+        """Call under _bus_lock: why stage 2 must not act although its probe got no reply
+        (the same checks as _commit_off_verdict), or None. The TV broadcasts its routing
+        while it boots and answers power queries only later (2026-11-21 21:00:02)."""
+        if self._tv_power is not False:
+            return "the TV is on again"
+        alive = self._tv_alive_at
+        if alive is not None and (alive >= started or now - alive < _TV_KEY_ALIVE_S):
+            return "the TV just sent a message"
+        if self._wake_sent_at is not None and now - self._wake_sent_at < _TV_WAKE_GRACE_S:
+            return "the TV is waking up"
+        if self._displayed_at != displayed_at:
+            return "the TV changed input meanwhile"
+        if self._displayed_pa != _DISPLAY_OFF and self._off_since is not None \
+                and self._displayed_at is not None and self._displayed_at > self._off_since:
+            return "an input was reported after the TV went off"
+        return None
+
+    def _mark_tv_off_acted(self, started, displayed_at):
+        """Stage 2 is about to act: record the input as "off" (as the verdict does when it
+        acts), so the return to Kodi resumes / tunes in. The vetoes are checked again in the
+        same _bus_lock section, so a message that came in meanwhile is never overwritten.
+        False = vetoed, do nothing."""
         now = time.monotonic()
         with self._bus_lock:
+            reason = self._stage2_veto(started, displayed_at, now)
             prev = self._displayed_pa
-            if prev != _DISPLAY_OFF:
+            if reason is None and prev != _DISPLAY_OFF:
                 self._displayed_pa = _DISPLAY_OFF
                 self._displayed_at = now
                 self._bus_pa_at = now
-        with self._pause_lock:
-            self._pending_pa = self._acted_pa = _DISPLAY_OFF
+        if reason:
+            self._log("still no power-status reply, but {0} -> leaving playback alone"
+                      .format(reason), force=True)
+            return False
         if prev != _DISPLAY_OFF:
+            with self._pause_lock:
+                # Never swallow an evaluation the follower scheduled after our mark (the TV
+                # came back): it then compares against "off" and still resumes / tunes in.
+                if self._pending_pa == self._acted_pa:
+                    self._pending_pa = _DISPLAY_OFF
+                self._acted_pa = _DISPLAY_OFF
             self._log("bus: TV-off -> active source = {0} (was {1})".format(
                 _DISPLAY_OFF, prev or "none"), force=True)
+        return True
 
     def _undo_wrong_off(self):
         """Watchdog: the +3 s re-check after an acting "off" verdict found the TV on, with no
@@ -1725,9 +1767,9 @@ class CECMonitor(xbmc.Monitor):
             self._log("not tuning in channel {0} again (gaming mode or stopping)"
                       .format(channel), force=True)
             return
-        if xbmc.getCondVisibility("Player.HasMedia"):
-            self._log("TV back on Kodi, but something else plays -> not tuning in channel {0}"
-                      .format(channel), force=True)
+        if xbmc.getCondVisibility("Player.HasMedia") or self._playback_opening():
+            self._log("TV back on Kodi, but something else plays or is starting -> not "
+                      "tuning in channel {0}".format(channel), force=True)
             return
         try:
             self._jsonrpc("Player.Open", {"item": {"channelid": channel}})

@@ -163,7 +163,8 @@ class FakeKodi:
         # The playing item as Player.GetItem reports it (a PVR channel: type "channel" + id).
         self.item = {"type": "unknown", "label": "a video"}
         self.channels = None           # valid PVR channel ids for Player.Open (None = any)
-        self.stops = 0
+        self.stops = 0                 # Player.Stop that stopped something
+        self.stop_calls = 0            # every Player.Stop request
         self.opens = []
 
     # --- PlayListPlayer: TMSG_MEDIA_STOP / PLAY / PAUSE / UNPAUSE wake the screensaver
@@ -198,21 +199,26 @@ class FakeKodi:
             self.item = {"type": "channel", "id": channel, "label": "channel"}
             self.player_events.append("onAVStarted")
             return "OK"
-        if method not in ("Player.GetItem", "Player.PlayPause", "Player.Stop"):
-            return None
-        if not has_media or (params.get("playerid") == 1) != has_video:
-            return self._error(-32100, "Failed to execute method.")
-        if method == "Player.GetItem":
-            return {"item": dict(self.item)}
         if method == "Player.Stop":
-            self.stops += 1
+            # PlayerOperations::Stop posts TMSG_MEDIA_STOP and answers OK; the handler wakes
+            # the screensaver, then stops only if something plays (PlayListPlayer.cpp:1027).
+            self.stop_calls += 1
             self._wake_screensaver()
+            if not has_media or (params.get("playerid") == 1) != has_video:
+                return "OK"
+            self.stops += 1
             for key in ("Player.HasMedia", "Player.HasVideo", "Player.HasAudio",
                         "Player.Paused", "Pvr.IsPlayingTv", "Player.PauseEnabled"):
                 self.infobools[key] = False
             self.item = {"type": "unknown", "label": ""}
             self.player_events.append("onPlayBackStopped")
             return "OK"
+        if method not in ("Player.GetItem", "Player.PlayPause"):
+            return None
+        if not has_media or (params.get("playerid") == 1) != has_video:
+            return self._error(-32100, "Failed to execute method.")
+        if method == "Player.GetItem":
+            return {"item": dict(self.item)}
         # Player.PlayPause: CanPause() first, then pause only if playing / unpause only if
         # paused (TMSG_MEDIA_PAUSE / UNPAUSE, which wake the screensaver).
         if not self.infobools.get("Player.PauseEnabled", True):

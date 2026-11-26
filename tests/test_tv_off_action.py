@@ -543,3 +543,80 @@ def test_no_tune_in_over_something_that_plays(env):
     env.play_music()
     mon._maybe_resume()
     assert env.kodi.opens == [] and "something else plays" in env.log_text()
+
+
+# ------------------------------------------------------------------ review fixes (0.9.0)
+def routing_during_the_probe(env):
+    def outcome():
+        env.tv_on_routing()        # the TV boots: it routes to Kodi but doesn't answer yet
+        return "silent"
+    return outcome
+
+
+@pytest.mark.parametrize("kind", ["live", "video-stop"])
+def test_tv_back_during_the_recheck_probe_is_not_stopped(env, kind):
+    mon = tv_on_showing_kodi(env, tv_off_video=STOP)
+    if kind == "live":
+        env.play_live(channel=12)
+    else:
+        env.play_video()
+    env.tv.script = ["silent", "silent", routing_during_the_probe(env)]
+    env.step()                                      # the verdict: paused
+    env.join_pause_timer()
+    recheck(env)                                    # +3 s: the TV routes during the probe
+    assert env.kodi.stops == 0
+    assert mon._tv_power is True and mon._displayed_pa == "1.0.0.0"
+    assert env.kodi.infobools["Player.Paused"] is False        # resumed
+    assert "leaving playback alone" in env.log_text()
+
+
+def test_own_wake_during_the_window_stops_nothing(env):
+    mon = tv_on_showing_kodi(env, standby_probe_active_source=False)
+    env.play_live(paused=True, channel=9)
+    env.screensaver(True)
+    mon._evaluate_and_fire_standby()
+    env.tv.power = "silent"
+    env.step()                                      # the verdict
+    assert mon._tv_power is False
+    env.screensaver(False)                          # you come back: our wake, the TV boots
+    recheck(env)                                    # +3 s: still silent
+    assert env.kodi.stops == 0
+    assert "the TV is waking up" in env.log_text()
+
+
+def test_console_input_after_the_tv_went_off_stops_nothing(env):
+    mon = tv_on_showing_kodi(env)
+    env.play_live(channel=5)
+    tv_turns_off(env)                               # paused, input "off"
+    env.clock.advance(1)
+    env.bus(4, 15, 0x82, 0x20, 0x00)                # the console claims the TV (One Touch Play)
+    env.join_pause_timer()
+    recheck(env)
+    assert env.kodi.stops == 0 and mon._displayed_pa == "2.0.0.0"
+    assert "an input was reported after the TV went off" in env.log_text()
+
+
+def test_no_tune_in_while_something_is_opening(env):
+    mon = tv_on_showing_kodi(env)
+    env.play_live(channel=6)
+    tv_turns_off(env)
+    recheck(env)                                    # stopped, channel 6 remembered
+    env.kodi.infobools["Window.IsActive(busydialog)"] = True   # you asked for something
+    tv_back_on_kodi(env)
+    assert env.kodi.opens == [] and mon._retune_channel is None
+    assert "something else plays or is starting" in env.log_text()
+
+
+def test_a_stream_that_ended_before_the_stop_leaves_nothing_behind(env, monkeypatch):
+    mon = tv_on_showing_kodi(env, tv_off_livetv=PAUSE)
+    env.play_live(channel=9, pausable=False)
+    tv_turns_off(env)                               # can't pause: left for stage 2
+
+    def ended_meanwhile(item):
+        env.stop_playback()                         # the programme ends right now
+        return False
+
+    monkeypatch.setattr(mon, "_pause_player", ended_meanwhile)
+    recheck(env)
+    assert env.kodi.stop_calls == 0 and mon._retune_channel is None
+    assert mon._own_stop_token is None

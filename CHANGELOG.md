@@ -7,6 +7,102 @@ peripheral must be **disabled** (Settings → System → Input → Peripherals; 
 Since 0.7.0 the add-on itself passes the TV remote's keys to Kodi (the UC Remote 3 uses
 JSON-RPC, unaffected).
 
+## Status: v0.9.0 — pause or stop on TV-off (videos / live TV), leaner add-on (2026-11-26)
+
+Offline harness in `tests/` (264 checks; 47 planted bugs, each caught, plus one that can't
+change a result). One adversarial review (4 lenses, each finding re-checked by a verifier)
+found 10 issues, fixed below; on-device verification pending.
+
+Why: you wanted to choose between pausing and stopping, separately for videos and live TV.
+A paused live channel keeps streaming: a paused Movistar+ channel keeps its plugin, session,
+Widevine decoder and ~27 manifest fetches a minute running. Live TV also drifts behind its
+guide while paused, and the 7 direct web-stream channels very likely can't pause at all. And
+the add-on's own memory and process use.
+
+- **When the TV is turned off** (new group in the settings, with the two mute settings):
+  - `tv_off_video`, "Videos (films, episodes, recordings, replays)": keep playing / pause
+    (default, as before) / stop.
+  - `tv_off_livetv`, "Live TV channels": PVR channels (`Pvr.IsPlayingTv`, PseudoTV Custom
+    channels included). Keep playing / pause / stop / stop, and tune in again when the TV is
+    back on Kodi (default). Guide replays and live streams started outside the TV guide
+    count as video.
+  - Replaces `pause_on_tv_off`, removed without conversion: a stored "off" would be ignored
+    (here it was the default "on"). Kodi keeps the old value as an invisible leftover.
+- **Two stages**:
+  - At the "off" verdict, every choice except keep pauses what plays.
+  - At the +3 s / +10 s re-checks, within 15 s of a real change to "off", the stop choices
+    stop. As with Kodi's own CEC Stop, that includes what is already paused (by you, or by
+    the add-on for an input switch), whatever input the TV was showing.
+  - The re-checks also catch what started meanwhile (PseudoTV's next programme). A stream
+    that can't pause is stopped there.
+  - Before acting, the re-check re-applies the verdict's checks: the TV said nothing since the
+    probe started, no wake of ours within 8 s, and no input change. A booting TV routes to Kodi
+    before it answers power queries.
+  - Playback started later while the TV is off is only paused, as before. A wrong "off" is
+    undone by the +3 s re-check (the previous input comes back, so the pause is resumed), and
+    nothing is stopped before it.
+- **Commands**: JSON-RPC `Player.PlayPause {play: false/true}` (safe to repeat; releases
+  Python's lock; also used for input-switch pausing), `Player.Stop` and
+  `Player.Open {channelid}`. The old `xbmc.Player().pause()` toggle held the lock.
+- **Tune in again**:
+  - The channel id is remembered at the stop. It is tuned in once, when the TV shows Kodi again,
+    and only if nothing plays or is opening (busy dialog).
+  - It is forgotten when other playback starts, when the live choice changes to keep or stop,
+    or when the add-on stops. No expiry, like a TV's last channel.
+- **Screensaver**: every Kodi stop closes the screensaver (PlayListPlayer.cpp:1027,
+  PlayerBuiltins.cpp:121). A one-shot token (30 s) keeps the add-on's own stop under the
+  screensaver, with the TV off, from waking the TV. Limit: until Kodi's screensaver starts
+  again (~10 min), a UC Remote key can't wake the TV.
+- **Fixes**:
+  - TV-off actions and the resume on return no longer silently need "Pause on input switch".
+  - The "off" re-checks also run with the mute setting off.
+  - A TV that comes back on without saying its input no longer disables the next TV-off
+    action: the input becomes "unknown" after 10 s, and a TV remote key puts Kodi's input
+    back.
+  - The add-on's stale pause is forgotten when new playback starts.
+  - A stream that can't pause is no longer recorded as paused by the add-on.
+  - "Resume when the TV switches back to Kodi" is now shown whenever a TV-off choice can pause.
+
+**Leaner add-on** (measured offline: the add-on is ~4.4–9 MB of Kodi's ~1.2 GB and doesn't
+leak):
+- **Code moves to `resources/lib/`**: `cec_power.py` and `cec_common.py`, with tiny start files
+  `service_entry.py` and `script_entry.py` (service.upnext's layout). Kodi compiles only the
+  start file at each start (PythonInvoker.cpp) and imports the rest from cached bytecode:
+  8.99 → 4.38 MB in a fresh interpreter, mostly a start-up peak.
+- **RunScript** (gaming mode, speaker wake) no longer loads the service code: ~55 → ~15 ms CPU.
+- **Fix**: a bare `RunScript(service.cec.power)` or a launch from Programs used to start a
+  second full service. It now opens the add-on settings, and unknown arguments only log a
+  warning.
+- **In-process TV power probe**: the watchdog sends cec-ctl's exact kernel message itself
+  instead of starting `cec-ctl` for every check (about 3,300 processes an hour during video).
+  - It uses its own blocking `/dev/cec0` handle (never the follower's O_NONBLOCK one), owned by
+    the watchdog thread.
+  - It reads the logical address first, then makes one `CEC_TRANSMIT` with reply 0x90 and
+    flags 0.
+  - `_classify_power_msg` reads the result as `_classify_power_reply` reads cec-ctl's
+    printout of it. An exhaustive test (every tx × rx × reply combination against a port of
+    cec-ctl's printing) proves they agree.
+  - ENOTTY/EFAULT, or EINVAL three times in a row, switch to the cec-ctl probe for the session.
+    Bus conditions stay "unknown", as before.
+- **Screensaver countdown while the TV is known off**: no REQUEST_ACTIVE_SOURCE rounds, and no
+  pointless standby when a probe found the TV off within 60 s (`SKIP_TV_OFF`).
+- **Tests**: a 24 h memory soak (no leftover processes, threads or requests; flat heap).
+
+Behaviour changes for existing features:
+- Live TV now stops (and tunes in again) by default instead of pausing.
+- Stop choices also stop paused video and act whatever input the TV showed.
+- Pause and resume use JSON-RPC.
+- A wrong "off" is undone at +3 s.
+- After the add-on's own stop under the screensaver, the TV stays off.
+- A Programs launch opens the settings.
+- TV checks no longer start `cec-ctl`.
+
+Known limits:
+- A live stream started outside the TV guide counts as video.
+- After a wrong "off" verdict with no reply at the +3 s re-check, a paused video waits for the
+  TV's own messages, as before.
+- A remembered channel is tuned in even if the TV comes back hours later. That is intended.
+
 ## Status: v0.8.0 — mute Kodi while the TV is off (2026-11-26)
 
 Offline harness in `tests/` (156 checks; 35 planted bugs, each caught). Two adversarial
@@ -215,7 +311,7 @@ Working & confirmed live:
   reads (Kodi `EVIOCGRAB`s every input device, so no other reader sees them). With libCEC
   also active this can deliver keys twice; 0.7.0 configures with `--no-rc-passthrough`.
 
-## Tunable knobs (service.py module constants)
+## Tunable knobs (resources/lib/cec_power.py module constants)
 
 - TV-off pause responsiveness: `_TV_WATCH_TICK_S` (1s) + `_TV_REPLY_TIMEOUT_MS` (500ms) +
   immediate re-probe ⇒ ~2s. To cut probe chatter at the cost of speed, raise the tick.
@@ -226,6 +322,11 @@ Working & confirmed live:
   event-driven), `_TV_OFF_RECHECK_S` (3, 10 s after an "off" verdict), `_TV_CONFIRM_TIMEOUT_MS`
   (1000 ms: confirm probe and slow-path probes), `_TV_WAKE_GRACE_S` (8 s no "off" after our
   wake), `_MUSIC_SETTLE_S` (10 s re-mute after music ends), `_SHUTDOWN_BUDGET_S` (4 s).
+- TV-off action (0.9.0): `_TV_OFF_RECHECK_S` (3, 10 s: the re-checks that undo a wrong "off"
+  at +3 s and stop at stage 2), `_STAGE2_WINDOW_S` (15 s after a real change to "off"),
+  `_OWN_STOP_TOKEN_S` (30 s: a screensaver close caused by our stop), `_LEFTOVER_OFF_S` (10 s
+  of TV on without an input message -> input unknown), `_OFF_FRESH_S` (60 s: skip the
+  countdown's standby when a probe found the TV off this recently).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -254,6 +355,11 @@ Working & confirmed live:
   (no false off while booting / when the TV talked meanwhile); Mute builtin with read-verify
   instead of JSON-RPC SetMute (AirPlay DACP); restart marker + Kodi 21 startup-mute fix;
   mute given back on add-on stop; shutdown within Kodi's 5 s; offline test harness `tests/`.
+- **0.9.0** — pause or stop on TV-off, separately for videos and live TV (stop and tune in
+  again by default for live TV); two stages (pause, then stop after a second check); wrong-off
+  undo; screensaver token; code in `resources/lib/` with tiny start files (bytecode cached;
+  no second service from RunScript); in-process TV power probe (no cec-ctl per check);
+  countdown skips its bus queries while the TV is known off; 24 h memory soak test.
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 
