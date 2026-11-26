@@ -148,6 +148,7 @@ class FakeKodi:
         self.jsonrpc_calls = []
         self.window_props = {}
         self.dialogs = []
+        self.settings_opened = 0
         self.pauses = 0
         self.abort = threading.Event()
         self.wait_calls = 0
@@ -363,6 +364,9 @@ def make_modules(kodi, clock):
         def setSettingBool(self, key, value):  # noqa: N802
             kodi.settings[key] = bool(value)
 
+        def openSettings(self):  # noqa: N802
+            kodi.settings_opened += 1
+
         def getAddonInfo(self, key):  # noqa: N802
             return {"profile": "special://profile/addon_data/service.cec.power/",
                     "name": "CEC Power Hooks", "id": "service.cec.power"}[key]
@@ -404,6 +408,16 @@ def make_modules(kodi, clock):
     return {"xbmc": xbmc, "xbmcaddon": xbmcaddon, "xbmcgui": xbmcgui, "xbmcvfs": xbmcvfs}
 
 
+def load_module(name, path, monkeypatch):
+    """Load an add-on module from `path` as `name` and register it in sys.modules for the
+    duration of the test (monkeypatch restores the previous entry afterwards)."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
 def cec_msg(initiator, destination, opcode, *operands):
     """A struct cec_msg buffer as CEC_RECEIVE fills it (len @16, msg @32)."""
     buf = bytearray(56)
@@ -424,9 +438,10 @@ class Env:
         self.sub = FakeSubprocess(self.tv)
         for name, module in make_modules(self.kodi, self.clock).items():
             monkeypatch.setitem(sys.modules, name, module)
-        spec = importlib.util.spec_from_file_location("cec_service_under_test", SERVICE_PY)
-        self.svc = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.svc)
+        # Every add-on module is loaded fresh for each test, against this test's fake Kodi
+        # modules, and registered under its real name so the service's imports find it.
+        self.common = load_module("cec_common", LIB_DIR / "cec_common.py", monkeypatch)
+        self.svc = load_module("cec_power", SERVICE_PY, monkeypatch)
         self.svc.time = types.SimpleNamespace(monotonic=self.clock.monotonic)
         self.svc.subprocess = self.sub
         self.monkeypatch = monkeypatch

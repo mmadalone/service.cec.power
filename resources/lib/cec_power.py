@@ -6,7 +6,6 @@ import re
 import select
 import struct
 import subprocess
-import sys
 import threading
 import time
 import xbmc
@@ -14,6 +13,10 @@ import xbmcaddon
 import xbmcgui
 import xbmcvfs
 
+from cec_common import ADDON_ID as _ADDON_ID
+from cec_common import GAMING_MODE_PROPERTY as _GAMING_MODE_PROPERTY
+from cec_common import HOME_WINDOW_ID as _HOME_WINDOW_ID
+from cec_common import NOTIFY_SPEAKERS_WAKE as _NOTIFY_SPEAKERS_WAKE
 
 CEC_CTL = "/usr/bin/cec-ctl"
 
@@ -117,10 +120,7 @@ _MUTE_MARKER = "tv_off_muted"
 _PWR_STATE_RE = re.compile(r"pwr-state:\s*\S+\s*\(0x([0-9a-fA-F]{2})\)")
 _RESPONSE_TIME_RE = re.compile(r"Approximate response time:\s*(\d+)\s*ms")
 
-_ADDON_ID = "service.cec.power"
 _OSD_NAME = "Kodi"
-_GAMING_MODE_PROPERTY = "service.cec.power.gaming"
-_HOME_WINDOW_ID = 10000
 
 # TV remote passthrough. CEC <User Control Pressed> UI command -> (Kodi remote button,
 # settings toggle, or None = always on). The buttons go to Kodi via JSON-RPC
@@ -166,7 +166,6 @@ _HOLD_S = 1.0
 _HOLD_GAP_S = 0.7
 _WAKE_KEYS = {1: 0x72, 2: 0x73, 3: 0x74, 4: 0x71}  # setting value -> red/green/yellow/blue
 _BOOST_VOLUME = 100
-_NOTIFY_SPEAKERS_WAKE = "speakers_wake"
 
 
 def _build_cmds(cec_device, phys_addr, standby_broadcast=True):
@@ -1800,52 +1799,9 @@ class CECPlayer(xbmc.Player):
         self._call("onPlayBackResumed", self._mon._on_playback_resumed)
 
 
-def _run_script_entry(argv):
-    """Handle RunScript(service.cec.power, gaming=on|off|toggle) and
-    RunScript(service.cec.power, speakers=wake) invocations.
-
-    Returns True if this invocation was a script call (and was handled);
-    False if it should fall through to service startup.
-    """
-    if len(argv) <= 1:
-        return False
-    if any(arg.strip().lower() == "speakers=wake" for arg in argv[1:]):
-        # The boost itself runs in the service: one at a time, restored on exit.
-        xbmc.executebuiltin("NotifyAll({0},{1})".format(_ADDON_ID, _NOTIFY_SPEAKERS_WAKE))
-        return True
-    target = None
-    for arg in argv[1:]:
-        if arg.startswith("gaming="):
-            target = arg.split("=", 1)[1].strip().lower()
-            break
-    if target is None:
-        return False
-    win = xbmcgui.Window(_HOME_WINDOW_ID)
-    current = win.getProperty(_GAMING_MODE_PROPERTY) == "1"
-    if target in ("on", "1", "true"):
-        new_val = True
-    elif target in ("off", "0", "false"):
-        new_val = False
-    elif target == "toggle":
-        new_val = not current
-    else:
-        xbmc.log("[service.cec.power] script: unknown gaming arg {0!r}".format(
-            target), xbmc.LOGWARNING)
-        return True
-    win.setProperty(_GAMING_MODE_PROPERTY, "1" if new_val else "")
-    try:
-        xbmcaddon.Addon().setSettingBool("gaming_mode", new_val)
-    except Exception as exc:
-        xbmc.log("[service.cec.power] script: setSettingBool failed: {0}".format(
-            exc), xbmc.LOGWARNING)
-    xbmc.log("[service.cec.power] gaming-mode -> {0}".format(new_val),
-             xbmc.LOGINFO)
-    return True
-
-
-if __name__ == "__main__":
-    if _run_script_entry(sys.argv):
-        sys.exit(0)
+def main():
+    """The service: started by Kodi through service_entry.py (never by RunScript, which goes
+    through script_entry.py and cec_common.run_script)."""
     monitor = CECMonitor()
     player = CECPlayer(monitor)
     xbmc.log("[service.cec.power] started", xbmc.LOGINFO)
