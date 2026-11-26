@@ -18,8 +18,10 @@ import types
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-# Mutation checks point this at a deliberately broken copy.
-SERVICE_PY = pathlib.Path(os.environ.get("CEC_SERVICE_PY", ROOT / "service.py"))
+# The add-on's Python code. Mutation checks point CEC_LIB_DIR at a copy of resources/lib with a
+# deliberately broken module (CEC_SERVICE_PY, one file, still works for the service module).
+LIB_DIR = pathlib.Path(os.environ.get("CEC_LIB_DIR", ROOT / "resources" / "lib"))
+SERVICE_PY = pathlib.Path(os.environ.get("CEC_SERVICE_PY", LIB_DIR / "cec_power.py"))
 
 # Belt and braces next to the shell's ulimit: a runaway test must not take the Pi down.
 _CAP = 3 << 30
@@ -412,7 +414,7 @@ def cec_msg(initiator, destination, opcode, *operands):
 
 
 class Env:
-    """One test's world: fake Kodi, clock, TV, cec-ctl and a fresh copy of service.py."""
+    """One test's world: fake Kodi, clock, TV, cec-ctl and a fresh copy of the add-on modules."""
 
     def __init__(self, tmp_path, monkeypatch):
         self.clock = FakeClock()
