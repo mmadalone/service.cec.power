@@ -9,9 +9,9 @@ JSON-RPC, unaffected).
 
 ## Status: v0.8.0 — mute Kodi while the TV is off (2026-11-26)
 
-Offline harness in `tests/` (145 checks; 27 planted bugs, each caught); an adversarial review
-of the first draft (4 lenses + verifiers) found 17 issues, all fixed below; on-device
-verification pending.
+Offline harness in `tests/` (156 checks; 35 planted bugs, each caught). Two adversarial
+reviews (4 + 2 lenses, findings verified with failing tests) found 17 + 5 issues, fixed below;
+on-device verification pending.
 
 Why: Kodi's sound goes to the HiFiBerry DAC + speakers, not through the TV, so with the TV
 off menu clicks and pop-up sounds still came out of the speakers. 0.7.0 only noticed the TV
@@ -24,14 +24,19 @@ being off while a video played on Kodi's input.
   AirPlay, UPnP/Music Assistant, radio) is not muted; Kodi re-mutes 10 s after it ends (at
   once if a video follows). With the TV off, music that closes the screensaver (or is
   resumed) no longer turns the TV on. Kodi closes the screensaver as soon as playback is asked
-  for, before a plugin/stream has opened: then the wake waits until it is known to be music or
-  video (at most 15 s; a plain key press still wakes at once). This relies on Kodi's "disable
+  for, often before a player exists (AirPlay and some DLNA apps send "stop" first; a plugin may
+  still be resolving), so with the TV off a non-video screensaver close waits ~1 s for music,
+  or until whatever is opening turns out to be music or video (at most 15 s). A plain key press
+  with the TV off therefore wakes it ~1-2 s later than before. This relies on Kodi's "disable
   screensaver for audio" (default on); with it off, closing the screensaver wakes the TV as
-  before.
+  before. A new music item still opening (no audio/video yet) keeps the 10 s grace.
 - **Only undoes its own mute**: mutes only an unmuted Kodi; if anyone unmutes while the TV is
   off — also a mute you had set yourself — that wins until the TV has been on again (also
-  across a Kodi restart while the TV stays off); a mute you set is never undone. A failed
-  unmute is retried every 10 s while the add-on still holds the mute.
+  across a Kodi restart while the TV stays off, unless you muted again); a mute you set is
+  never undone by the add-on — but note that Kodi 21 itself starts audible after a restart even
+  if you had muted (its startup bug below), and the add-on doesn't bring that mute back. A
+  failed unmute is retried every 10 s while the add-on still holds the mute; a toggle whose
+  result can't be read back is re-checked on the next pass.
 - **TV power is now tracked as its own state** (`_tv_power`, separate from `_displayed_pa`):
   - TV-on is event-driven — any <Active Source>, <Routing Change>, <Set Stream Path>, remote
     key or power report "on" from logical address 0 (never its <Give Device Power Status>
@@ -68,6 +73,8 @@ being off while a video played on Kodi's input.
   by all add-ons) while Kodi's GUI thread runs it (no DelayedCallGuard in Kodi 21's binding).
   So it is used rarely, never on the CEC follower thread (a held speaker-wake key now starts
   the boost on its own thread) and not after System.OnQuit.
+- **Quitting Kodi** with the screensaver running no longer turns the TV on (0.7.0 woke it:
+  Kodi closes the screensaver while it quits; System.OnQuit arrives first and is now honoured).
 - **Also**: One-Touch-Play on resume also when the TV is known off (after our own standby the
   model still said "Kodi shown"); "Verbose log output" now shows its lines (Kodi drops LOGDEBUG
   unless its own debug log is on); routing logs name the old address and non-TV initiators.

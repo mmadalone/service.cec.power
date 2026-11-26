@@ -165,11 +165,177 @@ def test_cancelled_opening_wakes_the_tv(env):
     assert woke_tv(env) == 1
 
 
-def test_key_press_with_nothing_playing_wakes_at_once(env):
+def test_tv_switched_on_meanwhile_is_not_pulled_to_kodi_when_nothing_starts(env):
+    mon = tv_goes_off(env)
+    opening(env, busy=True, media=False)
+    mon.onScreensaverDeactivated()
+    env.step()
+    env.bus(0, 15, 0x82, 0x00, 0x00)      # you switch the TV on (to its own apps)
+    env.kodi.infobools["Window.IsActive(busydialog)"] = False
+    env.run(15)
+    assert woke_tv(env) == 0 and mon._wake_pending_since is None
+
+
+def test_key_press_with_nothing_playing_wakes_after_a_second(env):
     mon = tv_goes_off(env)
     env.stop_playback()
     mon.onScreensaverDeactivated()
+    assert woke_tv(env) == 0
+    env.step(0.1)
+    assert woke_tv(env) == 0                 # still looking for music
+    env.step(1.0)
     assert woke_tv(env) == 1
+    assert "screensaver dismissed (nothing is playing) -> TV wake" in env.log_text()
+
+
+# ------------------------------------------------ second review: two-message starts, quit
+def test_airplay_stop_then_play_keeps_the_tv_off(env):
+    mon = tv_goes_off(env)
+    env.stop_playback()                      # STOP closed the screensaver; PLAY comes next
+    mon.onScreensaverDeactivated()
+    env.step(0.1)
+    env.play_music()                         # PAPlayer from the PLAY message
+    env.step(1.0)
+    assert woke_tv(env) == 0
+    assert "it is music -> leaving the TV off" in env.log_text()
+
+
+def test_music_found_between_the_checks_keeps_the_tv_off(env, monkeypatch):
+    mon = tv_goes_off(env)
+    env.stop_playback()
+    mon.onScreensaverDeactivated()
+    original = mon._playback_opening
+
+    def music_appears():                     # a plugin finishes between two reads
+        env.play_music()
+        return original()
+
+    monkeypatch.setattr(mon, "_playback_opening", music_appears)
+    env.kodi.infobools["Player.HasMedia"] = False
+    env.clock.advance(1.0)
+    with mon._bus_lock:
+        since = mon._wake_pending_since
+    mon._settle_pending_wake(env.clock.monotonic() - since, False, False, False, False)
+    assert woke_tv(env) == 0
+
+
+def test_kodi_quitting_with_the_screensaver_up_does_not_turn_the_tv_on(env):
+    mon = tv_goes_off(env)
+    mon.onNotification("xbmc", "System.OnQuit", '{"exitcode":0}')
+    mon.onScreensaverDeactivated()           # Kodi closes the screensaver while quitting
+    env.run(20)
+    assert woke_tv(env) == 0
+
+
+def test_kodi_quitting_during_a_video_does_not_turn_the_tv_on(env):
+    mon = tv_goes_off(env)
+    env.play_video(paused=True)
+    mon.onNotification("xbmc", "System.OnQuit", '{"exitcode":0}')
+    mon.onScreensaverDeactivated()           # immediate-wake path (video): still no wake
+    assert woke_tv(env) == 0
+
+
+# ------------------------------------------------ second review: re-mute ends the override
+def test_remute_after_your_unmute_survives_a_kodi_restart(env):
+    mon = tv_goes_off(env)
+    env.kodi.user_toggle_mute()              # you unmute ...
+    env.step(0.1)
+    env.kodi.user_toggle_mute()              # ... and mute again, TV still off
+    env.step(0.1)
+    assert env.marker() == "released\n"      # the override no longer stands
+    mon.onNotification("xbmc", "System.OnQuit", "{}")
+    mon.shutdown()
+    env.kodi.restart_with_saved_mute()       # Kodi saved your mute, starts audible inside-muted
+    env.start()
+    env.run(126)
+    assert env.kodi.ae_muted is True
+
+
+# ------------------------------------------------ second review: track changes in VideoPlayer
+def test_next_music_item_opening_keeps_the_sound(env):
+    mon = tv_goes_off(env)
+    env.play_music()
+    mon._on_playback_started()
+    env.run(5)
+    assert env.kodi.ae_muted is False
+    builtins = env.mute_builtins()
+    mon._kick_watch()                        # onPlayBackEnded: the next item opens
+    env.kodi.infobools.update({"Player.HasMedia": True, "Player.HasAudio": False,
+                               "Player.HasVideo": False})
+    env.run(2)
+    env.play_music()
+    mon._on_playback_started()
+    env.step(0.1)
+    assert env.mute_builtins() == builtins and env.kodi.ae_muted is False
+
+
+# ------------------------------------------------ second review: unconfirmed toggles
+def failing_reads_after_next_toggle(env, monkeypatch, count=1):
+    real = env.kodi.jsonrpc
+    state = {"armed": False, "left": count}
+    real_builtin = env.kodi.builtin
+
+    def builtin(command, wait=False):
+        real_builtin(command, wait)
+        state["armed"] = True
+
+    def jsonrpc(request):
+        if state["armed"] and state["left"] and "GetProperties" in request:
+            state["left"] -= 1
+            raise RuntimeError("read failed")
+        return real(request)
+
+    monkeypatch.setattr(env.kodi, "builtin", builtin)
+    monkeypatch.setattr(env.kodi, "jsonrpc", jsonrpc)
+    env.svc.xbmc.executebuiltin = builtin
+
+
+def test_unconfirmed_mute_is_owned_and_confirmed_on_the_next_pass(env, monkeypatch):
+    mon = tv_on(env)
+    failing_reads_after_next_toggle(env, monkeypatch)
+    env.tv.power = "silent"
+    env.run(10)
+    assert env.kodi.ae_muted is True and mon._mute_owned is True
+    env.run(2)
+    assert mon._seen_muted is True and mon._mute_owned is True
+    env.tv_on_routing()
+    env.step(0.1)
+    assert env.kodi.ae_muted is False      # still recognised as the add-on's own mute
+
+
+def test_unconfirmed_mute_that_did_not_take_is_retried(env, monkeypatch):
+    mon = tv_on(env)
+    failing_reads_after_next_toggle(env, monkeypatch)
+    env.kodi.messenger_running = False       # the toggle is lost AND its read-back fails
+    env.tv.power = "silent"
+    env.run(10)
+    assert env.kodi.ae_muted is False and mon._mute_owned is True   # tentative
+    env.kodi.messenger_running = True
+    env.run(2)
+    assert env.kodi.ae_muted is True and mon._mute_owned is True
+
+
+def test_unconfirmed_unmute_is_not_taken_for_your_override(env, monkeypatch):
+    mon = tv_goes_off(env)
+    failing_reads_after_next_toggle(env, monkeypatch)
+    env.play_music()
+    mon._on_playback_started()
+    env.step(0.1)                            # unmute for music, read-back fails
+    env.run(3)
+    assert env.kodi.ae_muted is False and mon._mute_owned is False
+    assert mon._mute_override_epoch is None
+    env.stop_playback()
+    mon._kick_watch()
+    env.run(12)
+    assert env.kodi.ae_muted is True         # music over, TV still off: muted again
+
+
+def test_startup_log_names_whose_mute_it_was(env):
+    env.write_marker("released\n")
+    env.kodi.restart_with_saved_mute()
+    env.start()
+    env.run(5)
+    assert "cleared a mute Kodi saved from the last session" in env.log_text()
 
 
 def test_without_disable_screensaver_for_audio_music_does_not_keep_the_tv_off(env):
