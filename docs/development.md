@@ -30,7 +30,7 @@ CEC hardware or `cec-ctl`.
 - Kodi's modules (`xbmc`, `xbmcaddon`, `xbmcgui`, `xbmcvfs`), including the JSON-RPC calls and
   info labels the add-on uses, and Kodi 21.3's volume and mute rules;
 - a fake clock;
-- a fake TV behind a fake `cec-ctl`;
+- a fake TV behind a fake `cec-ctl`, which also models how `cec-ctl`'s `-n` and the kernel route an answer;
 - a fake kernel for the in-process power check's device calls (`_cec_open`, `_cec_ioctl`,
   `_cec_close`).
 
@@ -43,7 +43,7 @@ Run it from the repository root, with a memory cap and a time limit:
 ```
 
 `conftest.py` also caps its own address space at 3 GiB, so a runaway test can't take a small
-machine down. At version 0.9.0 the suite has 276 tests; it was last run with Python 3.13.5 and
+machine down. At version 0.9.1 the suite has 303 tests; it was last run with Python 3.13.5 and
 pytest 9.0.3.
 
 | File | Covers |
@@ -51,6 +51,8 @@ pytest 9.0.3.
 | `test_tv_off_action.py` | The TV-off choices for videos and live TV: pause at the verdict, stop at the re-checks, tune in again, the wrong-"off" undo, the screensaver token. |
 | `test_watchdog.py` | When the watchdog checks the TV's power, and when two silent checks become an "off" verdict. |
 | `test_probe_inprocess.py` | The in-process power check: the exact kernel message, error handling, and agreement with the `cec-ctl` reading for every status combination. |
+| `test_active_source_probe.py` | The active-source question before standby: the flag order, answers from other devices and from the TV, and the fake `cec-ctl`'s model of how the kernel routes an answer. |
+| `test_follower_claim.py` | Taking the CEC device: the 5-second retry when it's busy, the shared-mode fallback, and stopping during the retry. |
 | `test_probe.py` | Reading `cec-ctl`'s power-status printout (the fallback check). |
 | `test_mute.py` | Mute while the TV is off: who mutes, who unmutes, whose choice wins. |
 | `test_startup_shutdown.py` | The restart marker, Kodi 21's startup mute bug, giving the mute back when the add-on stops. |

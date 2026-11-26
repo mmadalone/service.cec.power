@@ -25,7 +25,8 @@ def standby(env, displayed, **settings):
 def test_standby_fires_when_kodi_is_shown(env):
     standby(env, "1.0.0.0")
     assert any("--standby --to 15" in cmd for cmd in popen_text(env))
-    assert any("--request-active-source" in cmd for cmd in popen_text(env))
+    # "-n" before the message: cec-ctl must not wait for (and swallow) the answer
+    assert any("-n --request-active-source" in cmd for cmd in popen_text(env))
     assert "standby decision: FIRE" in env.log_text()
 
 

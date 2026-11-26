@@ -7,6 +7,68 @@ peripheral must be **disabled** (Settings → System → Input → Peripherals; 
 Since 0.7.0 the add-on itself passes the TV remote's keys to Kodi (the UC Remote 3 uses
 JSON-RPC, unaffected).
 
+## Status: v0.9.1 — standby check gets its answers; CEC device claim retries (2026-11-26)
+
+Offline harness in `tests/`: 303 checks (27 new); 14 planted bugs, each caught. The fake cec-ctl
+now models cec-ctl's option order and the kernel's reply routing: under the old order the
+behaviour tests fail, not only the order check. A Fable review of the change found two problems
+the new answers could cause (fixed below, with tests). On-device verification pending.
+
+- **Standby check fixed** (found while writing the docs; older than 0.9.0):
+  - The question before a standby ran `cec-ctl --request-active-source -n`. cec-ctl applies
+    `-n` only to the messages after it (man page; cec-ctl.cpp builds each message as its option
+    is parsed), so it waited up to 1 s for the reply itself.
+  - While a sender waits, the kernel takes the first matching message as its reply: for this
+    broadcast question, the first `<Active Source>` from any device (cec-adap.c). It hands it to
+    that sender (and bus monitors) only, unless CEC_MSG_FL_REPLY_TO_FOLLOWERS is set. So the
+    follower almost never saw the answer, and missed a device's own `<Active Source>` if it was
+    the first in that second (always, while Kodi was showing).
+  - Now `-n --request-active-source`: cec-ctl doesn't wait, and the answer reaches the
+    follower as an ordinary broadcast.
+  - Behaviour changes:
+    - Another device showing during the screensaver now suppresses standby through its answer.
+    - Right after a restart, with the TV on its own apps, a `0.0.0.0` answer gives
+      `SUPPRESS_OTHER_ACTIVE` instead of `SUPPRESS_UNKNOWN` (with "Send standby even when active
+      source is unknown" on: instead of a standby).
+    - An answer that changes the recorded input during a power check rejects that one "off"
+      reading (the next check retries). One right after an "off" verdict can keep stage 2 from
+      stopping a video; it never causes a wrong stop.
+  - Two problems the answers could cause, found by the review and fixed:
+    - **A late answer undid the wake.** A question goes out, you come back within a moment, and
+      the add-on switches the TV to Kodi; the console's answer to the earlier question then
+      arrived and put the console back (no resume, wrong input until the next input message).
+      Now an `<Active Source>` arriving within 2 s of a question that went out before the
+      add-on's own latest input switch is ignored and logged (`… ignored: it answers the
+      active-source question asked before Kodi took the input`). A round also no longer asks
+      once it has been told to stop.
+    - **A repeated input counted as an input change.** A device repeating the input already
+      recorded (an answer, typically) bumped `_displayed_at`, which the "off" verdict and stage 2
+      compare: they then logged "the TV changed input meanwhile" or "an input was reported
+      after the TV went off" although nothing changed, and stage 2 skipped its stop. Now a
+      repeat refreshes only the question's watch (`_bus_pa_at`). TV messages still veto through
+      `_tv_alive_at`, as before.
+  - To check on the TV:
+    - If it answered `0.0.0.0` while showing Kodi, every standby would be skipped (fails
+      safe). Fallback: switch off "Probe CEC bus for active source before standby".
+    - Whether it answers the question while in standby. That only matters with the mute
+      setting off. With it on, the add-on re-checks an off TV every 30 s and the questions are
+      skipped. With it off, the TV can be off without the add-on knowing, or known off for more
+      than 60 s, and the last question is still asked.
+- **Taking the CEC device after an add-on update:**
+  - Kodi 21.3 unloads the old copy before installing an update (AddonInstaller.cpp: UnloadAddon,
+    Install, LoadAddon). It waits up to 5 s for it to stop (PythonInvoker.cpp,
+    PYTHON_SCRIPT_TIMEOUT), then raises SystemExit in its threads. An old copy that overran
+    that could still hold the exclusive follower. The new copy then fell back to shared mode for
+    the session, with a wrong "Kodi's CEC Adapter is on" warning. Rare: this add-on normally
+    stops in 1–2 s.
+  - `_claim_follower` now retries EBUSY every 0.5 s for up to 5 s (`_CLAIM_RETRY_S`) before
+    that fallback. It logs `… is busy -> retrying …` and `… is free again after N s …`. A stop
+    or abort during the wait ends it, and the supervisor closes the device. Other errors
+    still raise.
+  - Behaviour change: when Kodi's own CEC Adapter really is on, its warning comes 5 s later.
+- **Comments:** the TV does send `<Standby>` before it powers off (2026-11-26 logs). Later
+  playback while the TV is off is paused only while Kodi's input is still recorded as shown.
+
 ## Status: v0.9.0 — pause or stop on TV-off (videos / live TV), leaner add-on (2026-11-26)
 
 Offline harness in `tests/` (276 checks; 56 planted bugs, each caught, plus one that can't
@@ -138,8 +200,8 @@ Known limits:
   - The "Physical address" setting is not compared with the real HDMI address. Moving the cable
     or adding a soundbar silently swaps the input logic. Check the setting after such changes.
   - Changing the Advanced-level "CEC device" setting fully applies only after a Kodi restart.
-- Found 2026-11-26 while writing the docs, from the cec-ctl manual and source and the kernel
-  source, not yet checked on the TV (older than 0.9.0): the standby check's
+- (Fixed in 0.9.1.) Found 2026-11-26 while writing the docs, from the cec-ctl manual and
+  source and the kernel source, not yet checked on the TV (older than 0.9.0): the standby check's
   `--request-active-source -n` doesn't work as meant. cec-ctl applies `-n` only to the
   messages after it, so it waits up to 1 s for the reply itself, and the kernel gives the
   first `<Active Source>` any device broadcasts in that second to cec-ctl only. So the
@@ -373,6 +435,8 @@ Working & confirmed live:
   `_OWN_STOP_TOKEN_S` (30 s: a screensaver close caused by our stop), `_LEFTOVER_OFF_S` (10 s
   of TV on without an input message -> input unknown), `_OFF_FRESH_S` (60 s: skip the
   countdown's standby when a probe found the TV off this recently).
+- Taking the CEC device (0.9.1): `_CLAIM_RETRY_S` (5 s: retry a busy device before the shared-mode
+  fallback; Kodi's own stop window), `_CLAIM_RETRY_STEP_S` (0.5 s).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -406,6 +470,8 @@ Working & confirmed live:
   undo; screensaver token; code in `resources/lib/` with tiny start files (bytecode cached;
   no second service from RunScript); in-process TV power probe (no cec-ctl per check);
   countdown skips its bus queries while the TV is known off; 24 h memory soak test.
+- **0.9.1** — the standby check's question no longer waits in cec-ctl (`-n` before the
+  message), so its answer reaches the add-on; a busy CEC device is retried for 5 s before the shared-mode fallback.
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 

@@ -32,18 +32,23 @@ The full notification text is "Kodi's CEC Adapter is on. Switch it off: Settings
 Input > Peripherals (both entries)". The log shows:
 
 ```
+/dev/cec0 is busy -> retrying for up to 5 s (a previous copy of this add-on may still be stopping)
 another CEC stack (Kodi's CEC Adapter?) holds /dev/cec0: TV remote, input tracking and smart standby are OFF …
 CEC follower started on /dev/cec0 (mode=0x11)
 ```
 
-Kodi's built-in CEC support holds the CEC device, so the add-on receives nothing from the bus.
+The add-on first retries for 5 seconds, so the notification comes about 5 seconds after the
+add-on starts. Kodi's built-in CEC support holds the CEC device, so the add-on
+receives nothing from the bus.
 To fix it:
 1. Open Settings → System → Input → Peripherals. It is shown at Kodi's Standard settings level
    or higher.
 2. Set "Enabled" to off in **every** "CEC Adapter" entry. A Pi 5 has two.
 3. Restart Kodi.
 
-A good start logs `mode=0x21`.
+A good start logs `mode=0x21`. If `mode=0x11` and the notification appear although Kodi's CEC
+Adapter is off, something else kept the device, for example a previous copy of this add-on that didn't stop: restart
+Kodi.
 
 ## The TV remote does nothing in Kodi
 
@@ -190,4 +195,8 @@ while still playing sound; the add-on works around this at start. The details ar
 | `WARNING: /dev/cec0 reports physical address f.f.f.f (unconfigured); CEC reception will NOT work on this device` | The adapter has no HDMI address. Usually nothing is connected to that HDMI port, or the TV's HDMI connection is down. |
 | `CEC follower error: …` | Opening or reading the CEC device failed. The message says why, for example a wrong "CEC device path" or missing permissions. The add-on retries after 1 s, doubling the wait up to 30 s. |
 | `script: unknown arguments …` | A `RunScript` call had no argument the add-on knows. Nothing was changed. |
-| `probe: no fresh observation within 2.0s` | No input announcement arrived after the active-source question. This is expected while Kodi itself is showing. Because of a known issue, it is also the usual result otherwise: see [The active-source question](how-it-works.md#the-active-source-question). |
+| `probe: no fresh observation within 2.0s` | No input announcement arrived within 2 seconds of the active-source question. This is normal while Kodi itself is showing: nobody answers for Kodi. |
+| `probe: fresh observation phys-addr=X dt=Nms` | After the active-source question, the add-on recorded input X, N ms after asking: usually the answer of the device on screen, but any input message in that window counts. |
+| `bus: ACTIVE_SOURCE … ignored: it answers the active-source question asked before Kodi took the input` | An `<Active Source>` (from any device, the TV included) arrived within 2 seconds of an active-source question that was asked before the add-on last switched the TV to Kodi. It is treated as an out-of-date answer and doesn't change the recorded input. A real switch announced in that window is missed until the next input message. |
+| `<device> is busy -> retrying for up to 5 s (…)` | The CEC device was busy when the add-on opened it (at start, or after a read error). The add-on tries again every half second for up to 5 seconds. This can happen for a moment after an add-on update. If it ends in `mode=0x11`, see [Kodi says "Kodi's CEC Adapter is on"](#kodi-says-kodis-cec-adapter-is-on). |
+| `<device> is free again after N.N s -> exclusive follower` | The device came free during that wait; the add-on is in sole charge of it. |

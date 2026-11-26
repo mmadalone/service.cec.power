@@ -155,6 +155,7 @@ class FakeKodi:
         self.pauses = 0
         self.abort = threading.Event()
         self.wait_calls = 0
+        self.on_wait = None            # callable() after each Monitor.waitForAbort clock step
         self.call_guard = None         # callable(what) run before every call into Kodi
         self.profile_dir = None
         self.kodi_settings = {"screensaver.disableforaudio": True}
@@ -436,6 +437,12 @@ class FakeSubprocess(types.SimpleNamespace):
         self._lock = threading.Lock()
         self.popen_exit = 0              # exit code of the next fire-and-forget commands
         self.run_exit = 0                # exit code of non-probe subprocess.run calls
+        # <Request Active Source>: the answer of the device on screen, (delay_s, initiator,
+        # pa_hi, pa_lo) or None (nobody answers, as for Kodi); see _answer_request.
+        self.active_source_answer = None
+        self.swallowed = 0               # answers the kernel handed to a waiting cec-ctl
+        self.answers_due = []            # (due time, initiator, pa_hi, pa_lo) for the follower
+        self.clock = None                # set by Env
 
     def run(self, cmd, **kwargs):
         with self._lock:
@@ -453,7 +460,28 @@ class FakeSubprocess(types.SimpleNamespace):
 
     def Popen(self, cmd, **kwargs):  # noqa: N802 (subprocess API)
         self.popens.append(list(cmd))
+        if "--request-active-source" in cmd and self.active_source_answer is not None:
+            self._answer_request(cmd)
         return types.SimpleNamespace(poll=lambda code=self.popen_exit: code)
+
+    def _answer_request(self, cmd):
+        """The device on screen answers <Request Active Source> with <Active Source>. cec-ctl
+        reads its options in order and "-n" toggles "wait for the reply" only for the messages
+        after it (cec-ctl.cpp, man page). While cec-ctl waits, the kernel hands the matching
+        reply to cec-ctl alone unless --reply-to-followers is given (cec-adap.c), so the
+        follower never sees it. Otherwise it reaches the follower as an ordinary broadcast."""
+        reply = True
+        for arg in cmd:
+            if arg in ("-n", "--no-reply"):
+                reply = not reply
+            elif arg == "--request-active-source":
+                break
+        if reply and "--reply-to-followers" not in cmd:
+            self.swallowed += 1
+            return
+        delay, initiator, pa_hi, pa_lo = self.active_source_answer
+        with self._lock:
+            self.answers_due.append((self.clock.monotonic() + delay, initiator, pa_hi, pa_lo))
 
     def popen_args(self):
         return [" ".join(cmd[3:]) for cmd in self.popens]
@@ -517,6 +545,8 @@ def make_modules(kodi, clock):
             if kodi.abort.is_set():
                 return True
             clock.advance(timeout if timeout is not None else 1.0)
+            if kodi.on_wait is not None:
+                kodi.on_wait()
             return kodi.abort.is_set()
 
     class Player:
@@ -636,6 +666,8 @@ class Env:
         self.kodi.profile_dir = tmp_path / "profile"
         self.tv = FakeTV()
         self.sub = FakeSubprocess(self.tv)
+        self.sub.clock = self.clock
+        self.kodi.on_wait = self._deliver_answers
         self.kernel = FakeCecKernel(self.tv)
         for name, module in make_modules(self.kodi, self.clock).items():
             monkeypatch.setitem(sys.modules, name, module)
@@ -749,6 +781,19 @@ class Env:
             self.mon._handle_cec_msg(cec_msg(initiator, destination, opcode, *operands))
         finally:
             self._in_follower.active = False
+
+    def _deliver_answers(self):
+        """<Active Source> answers that are due reach the follower (called from
+        Monitor.waitForAbort after the clock moved, so an answer always comes after its
+        request)."""
+        if self.mon is None:
+            return
+        now = self.clock.monotonic()
+        with self.sub._lock:
+            due = [a for a in self.sub.answers_due if a[0] <= now]
+            self.sub.answers_due = [a for a in self.sub.answers_due if a[0] > now]
+        for _, initiator, pa_hi, pa_lo in due:
+            self.bus(initiator, 15, 0x82, pa_hi, pa_lo)
 
     def tv_on_routing(self):
         """What this TV sends when turned on with its remote: Routing Change + Set Stream Path

@@ -10,7 +10,7 @@ built-in CEC support:
 - It can also mute Kodi while the TV is off (on by default). That is meant for setups where
   Kodi's sound goes to separate speakers rather than through the TV.
 
-Version 0.9.0 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
+Version 0.9.1 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
 
 > **Tested on one setup only:**
 > - Raspberry Pi 5 with Raspberry Pi OS (Debian 13 "trixie")
@@ -103,8 +103,11 @@ There is no Kodi repository or release zip yet: install from this source.
    ```
    - `mode=0x21` means the add-on is in sole charge of the CEC device.
    - `mode=0x11`, together with the error "another CEC stack (Kodi's CEC Adapter?) holds
-     /dev/cec0", means Kodi's CEC Adapter is still on. The TV remote, input tracking and smart
-     standby stay off until you disable it. Kodi also shows a notification about this.
+     /dev/cec0", usually means Kodi's CEC Adapter is still on. The add-on logs it after waiting
+     up to 5 seconds for the device, in case an older copy of itself is still stopping. The TV
+     remote, input tracking and smart standby don't work while the other program holds the
+     device: disable Kodi's adapter in every "CEC Adapter" entry and restart Kodi. Kodi also
+     shows a notification about this.
 4. **Check "Physical address"** (add-on settings → Advanced, visible at the Advanced settings
    level). The log line `CEC adapter physical address = …` shows the address Kodi really has.
    The setting must match it. The default, `1.0.0.0`, means Kodi is on the TV's HDMI 1 input.
@@ -169,7 +172,9 @@ The Philips TV's CEC quirks that shaped this design are listed in [CHANGELOG.md]
 
 ## Known limits
 
-- **Kodi's CEC Adapter.** It can't run at the same time as this add-on. If it was on when the
+- **Kodi's CEC Adapter.** It can't run at the same time as this add-on. If the CEC device is
+  busy, the add-on waits up to 5 seconds for it, then falls back to a mode in which it
+  receives nothing from the bus. If Kodi's adapter was on when the
   add-on started and you then switch it off, "mute while the TV is off" stays off until Kodi
   restarts.
 - **Physical address.** The "Physical address" setting is not compared with the real address.
@@ -191,13 +196,10 @@ The Philips TV's CEC quirks that shaped this design are listed in [CHANGELOG.md]
   going through the TV (a phone app, a network remote, a keyboard) doesn't turn the TV on. The
   TV's own power button does.
 - **First standby after a restart.** After Kodi starts, the add-on doesn't know which input the
-  TV shows until the TV announces one, a TV-remote key is pressed, or the add-on itself switches
-  the TV to Kodi. Until then the screensaver standby is skipped. The setting "Send standby even
+  TV shows until a device announces one (the TV, or another device, also as an answer to the
+  active-source question), a TV-remote key is pressed, or the add-on itself switches the TV to
+  Kodi. Until then the screensaver standby is skipped. The setting "Send standby even
   when active source is unknown" changes that.
-- **The active-source question before standby.** It is found by reading the source code and not
-  yet confirmed on the TV. The answer almost never reaches the add-on. While the question
-  waits, the add-on can also miss another device's announcement that it is now the active
-  source. See [The active-source question](docs/how-it-works.md#the-active-source-question).
 - **Mute.**
   - A TV that loses its HDMI connection (for example when its power is cut) reads as "unknown",
     so Kodi isn't muted then.

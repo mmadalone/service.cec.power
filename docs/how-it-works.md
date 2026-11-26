@@ -72,8 +72,18 @@ already saved its settings by then.
    - `--no-rc-passthrough` stops the kernel from also turning the TV's keys into keyboard
      events, which Kodi would read on top of the add-on's buttons.
    - Power checks wait until this setup has finished.
-3. **When another program holds the device.** If another program is already the exclusive
-   follower, usually Kodi's own CEC Adapter, the add-on:
+3. **When the device is busy.** The add-on first retries every half second for up to 5
+   seconds, logging `<device> is busy -> retrying for up to 5 s (a previous copy of this add-on
+   may still be stopping)`.
+   - Why: when Kodi updates or reinstalls the add-on, it waits up to 5 seconds for the old copy
+     to stop before it starts the new one (`PythonInvoker.cpp`, `PYTHON_SCRIPT_TIMEOUT`). An
+     old copy that took longer can still hold the device for a moment.
+   - If the device comes free, the log says `<device> is free again after N.N s -> exclusive
+     follower`.
+   - If the add-on is stopped during the wait, it closes the device and doesn't start.
+
+   If another program still holds the device after 5 seconds, usually Kodi's own CEC Adapter,
+   the add-on:
    - falls back to mode `0x11` (initiator plus ordinary follower);
    - logs an error and shows one notification;
    - leaves the adapter setup alone.
@@ -105,7 +115,7 @@ Everything except the regular power check goes through `cec-ctl` (`/usr/bin/cec-
 | Wake the TV (`<Image View On>`) | `cec-ctl -d <device> --image-view-on --to 0` |
 | Switch the TV to Kodi (`<Active Source>`) | `cec-ctl -d <device> --active-source phys-addr=<Physical address setting>` |
 | TV standby (`<Standby>`) | `cec-ctl -d <device> --standby --to 15` (broadcast), or `--to 0` when "Use broadcast for TV standby" is off |
-| Ask which device is showing (`<Request Active Source>`) | `cec-ctl -d <device> --request-active-source -n` (see [The active-source question](#the-active-source-question)) |
+| Ask which device is showing (`<Request Active Source>`) | `cec-ctl -d <device> -n --request-active-source` (see [The active-source question](#the-active-source-question)) |
 | Answer a power-status question | `cec-ctl -d <device> --to <asking device> --report-power-status pwr-state=on` |
 | Power check, fallback only | `cec-ctl -d <device> -s --to 0 --give-device-power-status --timeout <ms>` |
 
@@ -122,7 +132,7 @@ The regular power check doesn't start a process; see [The TV's power](#the-tvs-p
 | `<Give Device Power Status>` | the TV | No conclusion: the tested TV also asks this while in standby. |
 | any other message | the TV, while believed off | Power check, at most once every 10 seconds. |
 | `<Give Device Power Status>` sent to Kodi | any device | Answers "on" (Kodi is running). The tested TV only forwards remote keys to a device that answers. |
-| `<Active Source>`, `<Set Stream Path>`, `<Routing Change>` | any device | Records the announced address as the input on screen. If `<Set Stream Path>` or `<Routing Change>` names Kodi's address, the add-on answers `<Active Source>`. |
+| `<Active Source>`, `<Set Stream Path>`, `<Routing Change>` | any device | Records the announced address as the input on screen (except an `<Active Source>` ignored as a late answer; see [The active-source question](#the-active-source-question)). If `<Set Stream Path>` or `<Routing Change>` names Kodi's address, the add-on answers `<Active Source>`. |
 | `<Standby>` | another device | Ignored. A console sends one when it stops being the active source, and that must not pause Kodi. |
 
 ## The TV's power
@@ -178,7 +188,8 @@ when any of these happened:
   seconds;
 - the add-on sent `<Image View On>` within the last 8 seconds (the tested TV needed 1.1–5.8
   seconds to answer again after a wake);
-- an input announcement was recorded during the checks.
+- the add-on recorded a different input during the checks, or switched the TV to Kodi itself
+  (a device repeating the input already recorded doesn't count).
 
 Once the TV is believed off, a single "off" result keeps it off. The exception is a video
 playing on Kodi's input with a TV-off choice other than "Keep playing": then the full two-check
@@ -212,7 +223,7 @@ playing" or "Switch TV back to Kodi when playback resumes" is on. Otherwise it i
 The add-on keeps one value for the input the TV shows (`_displayed_pa`). It is:
 - **unknown** at start;
 - **an address** from the latest `<Active Source>`, `<Routing Change>` or `<Set Stream Path>`
-  on the bus, Kodi's own address when the add-on switches the TV to Kodi itself, or the
+  on the bus (except an `<Active Source>` ignored as a late answer), Kodi's own address when the add-on switches the TV to Kodi itself, or the
   previous value when a wrong "off" is undone;
 - **"off"** in two cases:
   - an "off" verdict finds a video playing with a choice other than "Keep playing";
@@ -268,8 +279,9 @@ Playback is controlled through JSON-RPC:
   - the TV sent a message showing it is on since the check started, or within the last 3
     seconds;
   - the add-on woke the TV within the last 8 seconds;
-  - the input changed;
-  - an input was reported after the TV went off.
+  - the add-on recorded a different input, or switched the TV to Kodi itself, since the check
+    started;
+  - it did either after the TV went off, and the recorded input is no longer "off".
 - **Stop choices** stop the video, paused or not. For live TV with "Stop, and tune in again",
   the channel id is remembered.
 - **"Pause"** pauses anything still playing. If it can't be paused, it is stopped instead, and
@@ -341,8 +353,8 @@ feature needs the TV's power, and mutes Kodi then (if that is on).
 
 ### The active-source question
 
-**What the code does.** The add-on runs `cec-ctl -d <device> --request-active-source -n` at
-these times:
+**What it does.** The add-on runs `cec-ctl -d <device> -n --request-active-source` at these
+times:
 - before a standby decision, when "Only standby when Kodi is the active HDMI source" and "Probe
   CEC bus for active source before standby" are both on;
 - during the countdown, when "Probe CEC bus for active source before standby" is on and the
@@ -350,33 +362,36 @@ these times:
   previous question's watch (up to 2 seconds) ended. It is skipped while the TV is believed
   off.
 
-After each question it watches for up to 2 seconds whether its bus reader records an input
-announcement (`_probe_active_source`). The intent, stated in the code, is that the device
-showing answers with `<Active Source>`, which the reader records.
+`-n` tells `cec-ctl` not to wait for an answer. By the CEC standard the device on screen
+answers with `<Active Source>`, an ordinary broadcast that the add-on's bus reader records.
+Whether the tested TV answers is still to be confirmed live. The add-on watches for up to 2
+seconds (`_probe_active_source`), checking every quarter second, and ends the watch at the
+first check after an input message was recorded (`probe: fresh observation phys-addr=X
+dt=Nms`, where X is the recorded input). Nobody answers for Kodi, so while Kodi is showing the
+watch normally runs the full 2 seconds (`probe: no fresh observation within 2.0s`).
 
-**Known issue.** This was found on 2026-11-26 by reading the installed `cec-ctl` manual, the
-`cec-ctl` source and the Linux kernel source. It has not been checked on the TV.
-- **`cec-ctl` waits for the answer itself.** Its manual says `-n` ("don't wait for a reply")
-  applies to the messages that *follow* it, and here it comes after the message. So `cec-ctl`
-  sends the question expecting `<Active Source>` back, and waits up to 1 second (its default).
-- **The kernel gives that answer to `cec-ctl`.** While `cec-ctl` waits, the kernel takes the
-  first `<Active Source>` any device broadcasts as the reply, because the question was a
-  broadcast. It hands the reply to `cec-ctl` and, bus monitors aside, to no one else. Followers
-  get a reply only when the sender asks for it (`CEC_MSG_FL_REPLY_TO_FOLLOWERS`, `cec-ctl
-  --reply-to-followers`), which isn't the case here.
-- **So the answer rarely arrives.** It reaches the add-on only if it comes after `cec-ctl`'s
-  1-second wait and within the add-on's 2-second watch.
-- **Unprompted announcements are lost too.** An `<Active Source>` that a device sends by itself
-  during that second, for example a console that was just switched on, is also taken by
-  `cec-ctl` if it is the first one in that second. While Kodi is showing, nobody answers the
-  question, so such an announcement would be the first. The add-on then misses that input
-  change. If nothing else reports it, a later
-  standby decision can find Kodi's input recorded while the console is showing, and send
-  standby.
+Two rules keep answers from misleading the add-on:
+- **An `<Active Source>` right after Kodi took the input is ignored.** If the add-on switched
+  the TV to Kodi itself after the question went out (for example you came back during the
+  watch), any `<Active Source>` (from any device, the TV included) arriving within 2 seconds of
+  the question is taken for a late answer and ignored. It is logged as `bus: ACTIVE_SOURCE (LA
+  n) X ignored: it answers the active-source question asked before Kodi took the input`. A
+  real switch announced in that window is missed until the next input message.
+- **An answer repeating the recorded input is no input change.** It ends the watch, but it
+  doesn't count as an input change for the "off" verdict and the second TV-off step.
 
-Outside that second, the decision has the input announcements that the TV and other devices send
-by themselves, which the add-on does receive, plus the add-on's own input switches. Fixing this
-needs a code change, which hasn't been made yet.
+**Before 0.9.1.** The command was `cec-ctl -d <device> --request-active-source -n`. Found on
+2026-11-26 from the installed `cec-ctl` manual, the `cec-ctl` source and the Linux kernel
+source:
+- **`cec-ctl` waited for the answer itself.** Its manual says `-n` applies to the messages that
+  *follow* it, so placed after the message it did nothing. `cec-ctl` waited up to 1 second.
+- **The kernel gave the answer to `cec-ctl` only.** While a sender waits, the kernel takes the
+  first matching message as its reply: for this broadcast question, the first `<Active Source>`
+  from any device. It hands the reply to that sender and, bus monitors aside, to no one else,
+  unless the sender asks for `CEC_MSG_FL_REPLY_TO_FOLLOWERS` (`cec-ctl --reply-to-followers`).
+- **So the answer almost never reached the add-on.** A device's own `<Active Source>` sent in
+  that second (for example a console that was just switched on) was missed too, if it was the
+  first `<Active Source>` in that second, which it always was while Kodi was showing.
 
 ## Mute while the TV is off
 

@@ -94,12 +94,20 @@ _DISPLAY_OFF = "off"  # sentinel for _displayed_pa: TV is in standby (not showin
 _PROBE_BUDGET_S = 2.0
 _PROBE_POLL_S = 0.25
 
+# Taking the CEC device. When Kodi updates or reinstalls this add-on it waits up to 5 s for the
+# old copy to stop (PythonInvoker.cpp, PYTHON_SCRIPT_TIMEOUT) before it starts the new one. An
+# old copy that overran that can still hold the exclusive follower for a moment, so a busy
+# device is retried this long before falling back to the shared mode.
+_CLAIM_RETRY_S = 5.0
+_CLAIM_RETRY_STEP_S = 0.5
+
 # TV power watchdog. This TV reports power-status "on" whenever its panel is on — INCLUDING
 # while its source menu is open — and gives no power-status reply only when actually off
-# (standby), even though it still ACKs and keeps polling the Pi. It sends nothing when it
-# turns off, so "off" can only be found by asking; "on" also arrives by itself (see
-# _TV_ON_OPCODES). Two missing replies in a row (the second with the full CEC response time)
-# make an "off" verdict, unless the TV showed signs of life meanwhile. Only the watchdog
+# (standby), even though it still ACKs and keeps polling the Pi. A TV need not announce that
+# it turns off (this one sends <Standby> first, 2026-11-26 logs, but nothing relies on it), so
+# "off" is only ever found by asking; "on" also arrives by itself (see _TV_ON_OPCODES). Two
+# missing replies in a row (the second with the full CEC response time) make an "off" verdict,
+# unless the TV showed signs of life meanwhile. Only the watchdog
 # thread probes: the kernel hands a reply to the first waiter, so two probes in flight could
 # steal each other's answer and read as a false "off".
 _TV_WATCH_TICK_S = 1          # watchdog pass; probe cadence while something audible is at stake
@@ -133,8 +141,9 @@ _TV_OFF_STOPS = (_TV_OFF_STOP, _TV_OFF_STOP_RETUNE)
 # TV off) is ours, so it must not wake the TV.
 _OWN_STOP_TOKEN_S = 30
 # Stage 2 (stop) runs only this soon after a real change to "off": playback someone starts
-# later while the TV is off is only paused, as before. Long enough for PseudoTV's next
-# programme, which starts within seconds of the previous one ending.
+# later while the TV is off is never stopped (it is paused only while Kodi's input is still
+# recorded as shown). Long enough for PseudoTV's next programme, which starts within seconds of
+# the previous one ending.
 _STAGE2_WINDOW_S = 15
 # The TV came back on but never said which input it shows: after this long, stop treating its
 # input as "off" (else the next TV-off would be taken for the one already handled).
@@ -226,8 +235,12 @@ def _build_cmds(cec_device, phys_addr, standby_broadcast=True):
                           "--active-source", "phys-addr=" + phys_addr],
         "standby":       [CEC_CTL, "-d", cec_device,
                           "--standby", "--to", standby_to],
+        # "-n" (don't wait for the reply) must come BEFORE the message: cec-ctl applies it only
+        # to the messages after it. Placed after (before 0.9.1), cec-ctl waited for the reply
+        # itself, and the kernel hands a reply only to the sender that waits for it: the
+        # follower never saw the answer, nor any other <Active Source> sent in that second.
         "request_active_source": [CEC_CTL, "-d", cec_device,
-                                  "--request-active-source", "-n"],
+                                  "-n", "--request-active-source"],
     }
 
 
@@ -370,6 +383,10 @@ class CECMonitor(xbmc.Monitor):
         self._displayed_pa = None
         self._displayed_at = None
         self._bus_pa_at = None
+        # When the last active-source question went out, and when the add-on last set the input
+        # itself: an <Active Source> answering a question asked before that is stale.
+        self._question_at = None
+        self._claim_at = None
 
         self._screensaver_activated_at = None
 
@@ -596,14 +613,19 @@ class CECMonitor(xbmc.Monitor):
         tracker stays in sync; only a real bus observation updates the standby
         freshness timestamp. Most-recent wins: a later real switch-away supersedes a
         self-claim, so a stale self-claim can never spoof a standby FIRE.
+        A bus message repeating the input already recorded is no input change: it refreshes
+        the probe's freshness only, not _displayed_at (which the "off" vetoes compare).
         """
         with self._bus_lock:
             prev = self._displayed_pa
             now = time.monotonic()
             self._displayed_pa = pa_str
-            self._displayed_at = now
+            if prev != pa_str or not from_bus:
+                self._displayed_at = now
             if from_bus:
                 self._bus_pa_at = now
+            else:
+                self._claim_at = now
         if prev != pa_str:
             self._on_display_changed(prev, pa_str, source)
 
@@ -1038,17 +1060,36 @@ class CECMonitor(xbmc.Monitor):
             self._log("could not read physical address: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
 
-    def _claim_follower(self, fd):
-        """Become the exclusive follower and return the mode set. If another CEC stack
-        already is (Kodi's own CEC Adapter / libCEC), warn and fall back to a
-        non-exclusive follower; the adapter configuration is then left to that stack,
-        since reconfiguring it underneath libCEC only makes the two fight."""
+    @staticmethod
+    def _try_exclusive(fd):
+        """One exclusive-follower claim. False = another handle holds it (EBUSY)."""
         try:
             fcntl.ioctl(fd, CEC_S_MODE, struct.pack('=I', _CEC_MODE_EXCL))
-            return _CEC_MODE_EXCL
         except OSError as exc:
             if exc.errno != errno.EBUSY:
                 raise
+            return False
+        return True
+
+    def _claim_follower(self, fd):
+        """Become the exclusive follower and return the mode set, or None if the add-on stops
+        meanwhile. A busy device is retried for _CLAIM_RETRY_S: after an add-on update the old
+        copy may still be letting go of it. If another CEC stack holds it for good (Kodi's own
+        CEC Adapter / libCEC), warn and fall back to a non-exclusive follower; the adapter
+        configuration is then left to that stack, since reconfiguring it underneath libCEC
+        only makes the two fight."""
+        if self._try_exclusive(fd):
+            return _CEC_MODE_EXCL
+        started = time.monotonic()
+        self._log("{0} is busy -> retrying for up to {1:.0f} s (a previous copy of this add-on "
+                  "may still be stopping)".format(self.cec_device, _CLAIM_RETRY_S), force=True)
+        while time.monotonic() - started < _CLAIM_RETRY_S:
+            if self._follower_stop.is_set() or self.waitForAbort(_CLAIM_RETRY_STEP_S):
+                return None
+            if self._try_exclusive(fd):
+                self._log("{0} is free again after {1:.1f} s -> exclusive follower".format(
+                    self.cec_device, time.monotonic() - started), force=True)
+                return _CEC_MODE_EXCL
         fcntl.ioctl(fd, CEC_S_MODE, struct.pack('=I', _CEC_MODE))
         self._log("another CEC stack (Kodi's CEC Adapter?) holds {0}: TV remote, input "
                   "tracking and smart standby are OFF until it is disabled in Settings > "
@@ -1069,6 +1110,8 @@ class CECMonitor(xbmc.Monitor):
             try:
                 fd = os.open(self.cec_device, os.O_RDWR | os.O_NONBLOCK)
                 mode = self._claim_follower(fd)
+                if mode is None:
+                    continue  # stopping during the claim: the finally closes the device
                 if mode == _CEC_MODE_EXCL:
                     # Reconfiguring clears the logical address, which aborts a probe in
                     # flight: no probes until it is done.
@@ -1141,14 +1184,18 @@ class CECMonitor(xbmc.Monitor):
                          "--report-power-status", "pwr-state=on"],
                         "power status 'on' -> logical address {0}".format(initiator))
             return
-        # NB: we intentionally do NOT act on a received <Standby>. This TV sends none on
-        # power-off (the power watchdog handles that); a <Standby> we *do* see comes from
-        # another source (e.g. the console going to standby as it loses the active-source
-        # claim), which must not pause Kodi.
+        # NB: a <Standby> never pauses Kodi. One from the TV only brings a power check forward
+        # (_note_tv_message; this TV sends one before it powers off, 2026-11-26 logs); one from
+        # another device (e.g. the console going to standby as it loses the active-source
+        # claim) is ignored here.
         if opcode == OP_ACTIVE_SOURCE and length >= 4:
             pa = (msg[2] << 8) | msg[3]
             name = 'ACTIVE_SOURCE' if initiator == _LA_TV \
                 else 'ACTIVE_SOURCE (LA {0})'.format(initiator)
+            if self._answer_predates_claim():
+                self._log("bus: {0} {1} ignored: it answers the active-source question asked "
+                          "before Kodi took the input".format(name, _format_pa(pa)), force=True)
+                return
         elif opcode == OP_SET_STREAM_PATH and length >= 4:
             pa = (msg[2] << 8) | msg[3]
             name = 'SET_STREAM_PATH'
@@ -1165,6 +1212,17 @@ class CECMonitor(xbmc.Monitor):
             # The TV is switching to us: confirm with <Active Source> (CEC routing
             # control). The TV only forwards its remote keys to the active source.
             self._fire("active_source", "TV selected Kodi ({0}) -> active source".format(name))
+
+    def _answer_predates_claim(self):
+        """An <Active Source> arriving within the answer window of an active-source question
+        that went out before the add-on's own latest input switch (e.g. a console answering
+        just as the user comes back and Kodi takes the input): it answers the question, not
+        our claim, which that device only heard afterwards."""
+        now = time.monotonic()
+        with self._bus_lock:
+            asked, claimed = self._question_at, self._claim_at
+        return asked is not None and claimed is not None and claimed >= asked \
+            and now - asked < _PROBE_BUDGET_S
 
     def _note_tv_message(self, opcode, msg, length):
         """Power evidence from a message the TV (logical address 0) sent. Follower thread:
@@ -1269,10 +1327,15 @@ class CECMonitor(xbmc.Monitor):
 
     def _probe_active_source(self, budget_s=_PROBE_BUDGET_S, stop=None):
         """Broadcast REQUEST_ACTIVE_SOURCE; the active source (if any) replies and
-        the follower records it. Best-effort: confirms 'another source is active'
-        reliably; cannot positively confirm us (nobody answers for Kodi). stop: the
-        periodic loop's stop event (the wait ends early when it is set)."""
+        the follower records it. cec-ctl sends it without waiting for the reply ("-n" first),
+        so the answer is an ordinary broadcast the follower receives. Best-effort: confirms
+        'another source is active'; cannot positively confirm us (nobody answers for Kodi).
+        stop: the periodic loop's stop event (the wait ends early when it is set)."""
+        if stop is not None and stop.is_set():
+            return
         probe_start = time.monotonic()
+        with self._bus_lock:
+            self._question_at = probe_start
         self._fire("request_active_source", "probe: REQUEST_ACTIVE_SOURCE broadcast")
         deadline = probe_start + budget_s
         while time.monotonic() < deadline:
