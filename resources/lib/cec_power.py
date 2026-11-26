@@ -8,6 +8,8 @@ import struct
 import subprocess
 import threading
 import time
+from collections import namedtuple
+
 import xbmc
 import xbmcaddon
 import xbmcgui
@@ -100,6 +102,28 @@ _TV_KEY_ALIVE_S = 3
 # no "off" verdict this long after our own wake.
 _TV_WAKE_GRACE_S = 8
 _STANDBY_CONFIRM_S = 5        # after our own <Standby>, check that the TV went off
+
+# What happens to video / live TV when the TV goes off (settings tv_off_video, tv_off_livetv).
+# Stage 1, at the "off" verdict: every choice but "keep playing" pauses what plays. Stage 2, at
+# the re-checks (_TV_OFF_RECHECK_S) that still find the TV off: the stop choices stop it, paused
+# or not. So a wrong "off" can only cause a short pause, and the +3 s re-check undoes that.
+_TV_OFF_KEEP, _TV_OFF_PAUSE, _TV_OFF_STOP, _TV_OFF_STOP_RETUNE = 0, 1, 2, 3
+_TV_OFF_NAMES = ("keep playing", "pause", "stop", "stop + tune in again")
+_TV_OFF_STOPS = (_TV_OFF_STOP, _TV_OFF_STOP_RETUNE)
+# Every Kodi stop also closes the screensaver; a close this soon after our own stop (with the
+# TV off) is ours, so it must not wake the TV.
+_OWN_STOP_TOKEN_S = 30
+# Stage 2 (stop) runs only this soon after a real change to "off": playback someone starts
+# later while the TV is off is only paused, as before. Long enough for PseudoTV's next
+# programme, which starts within seconds of the previous one ending.
+_STAGE2_WINDOW_S = 15
+# The TV came back on but never said which input it shows: after this long, stop treating its
+# input as "off" (else the next TV-off would be taken for the one already handled).
+_LEFTOVER_OFF_S = 10
+
+# The video Kodi plays, from JSON-RPC: live = a PVR TV channel (Pvr.IsPlayingTv), channel = its
+# id for Player.Open (None for other video).
+_VideoItem = namedtuple("_VideoItem", "playerid live channel paused")
 
 # Mute while the TV is off: Kodi's audio goes to the DAC + speakers, not through the TV.
 _MUSIC_SETTLE_S = 10          # re-mute this long after audio-only playback ends (track gaps)
@@ -236,6 +260,16 @@ def _setting_bool(addon, setting_id, default):
         return default
 
 
+def _setting_choice(addon, setting_id, default, count):
+    """getSettingInt for a spinner added in this version (see _setting_bool), limited to its
+    `count` options."""
+    try:
+        value = addon.getSettingInt(setting_id)
+    except (RuntimeError, TypeError):
+        return default
+    return value if 0 <= value < count else default
+
+
 def _join(thread, deadline):
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -279,6 +313,9 @@ class CECMonitor(xbmc.Monitor):
         self._pending_pa = None
         self._acted_pa = None
         self._we_paused = False
+        # A live TV channel the add-on stopped when the TV went off: tuned in again when the TV
+        # is back on Kodi's input (under _pause_lock).
+        self._retune_channel = None
 
         # TV power watchdog: the only thread that probes the TV's power and that changes the
         # mute for the TV state. _watch_kick wakes it early (TV evidence, playback, settings,
@@ -293,6 +330,7 @@ class CECMonitor(xbmc.Monitor):
         # _wake_sent_at = our last <Image View On>; _probe_reqs = requested probe times.
         self._tv_power = None
         self._tv_on_epoch = 0
+        self._tv_on_at = None           # when _tv_power last became True
         self._tv_alive_at = None
         self._wake_sent_at = None
         self._probe_reqs = []           # requested probe times (monotonic), earliest first
@@ -302,6 +340,8 @@ class CECMonitor(xbmc.Monitor):
         # Watchdog-thread-only scheduling and playback state.
         self._last_probe_at = None
         self._off_rechecks = []
+        self._off_since = None          # last real change to "off" (stage 2 window start)
+        self._off_prev_pa = None        # the input an acting "off" verdict replaced (undo)
         self._unknown_streak = 0
         self._music_seen_at = None
         self._last_mute_desired = None
@@ -332,6 +372,7 @@ class CECMonitor(xbmc.Monitor):
         self._mute_retry_after = 0.0
         self._quitting = False             # System.OnQuit seen: Kodi has saved its settings
         self._stopping = False             # shutdown() started: no new mute or pause actions
+        self._own_stop_token = None        # under _state_lock: see _OWN_STOP_TOKEN_S
         self._started_at = time.monotonic()
         self._profile_dir = xbmcvfs.translatePath(
             xbmcaddon.Addon().getAddonInfo("profile"))
@@ -360,7 +401,11 @@ class CECMonitor(xbmc.Monitor):
         self.pause_resume_on_return = addon.getSettingBool("pause_resume_on_return")
         self.input_switch_debounce_ms = addon.getSettingInt("input_switch_debounce_ms")
         self.switch_source_on_resume = addon.getSettingBool("switch_source_on_resume")
-        self.pause_on_tv_off = addon.getSettingBool("pause_on_tv_off")
+        self.tv_off_video = _setting_choice(addon, "tv_off_video", _TV_OFF_PAUSE, 3)
+        self.tv_off_livetv = _setting_choice(addon, "tv_off_livetv", _TV_OFF_STOP_RETUNE, 4)
+        if self.tv_off_livetv in (_TV_OFF_KEEP, _TV_OFF_STOP):
+            with self._pause_lock:
+                self._retune_channel = None  # the new choice never tunes in again
         self.mute_on_tv_off = _setting_bool(addon, "mute_on_tv_off", True)
         self.mute_keep_music = _setting_bool(addon, "mute_keep_music", True)
         self.remote_enabled = addon.getSettingBool("remote_enabled")
@@ -378,22 +423,23 @@ class CECMonitor(xbmc.Monitor):
         self._log(
             "settings: standby={0} delay={1}min only_active={2} probe={3} on_unknown={4} "
             "probe_interval={5}s bcast={6} wake={7} active_source={8} pause={9} resume={10} "
-            "debounce={11}ms switch_resume={12} tv_off={13} dev={14} pa={15} gaming={16}".format(
+            "debounce={11}ms switch_resume={12} dev={13} pa={14} gaming={15}".format(
                 self.standby_enabled, self.standby_delay_min, self.standby_only_if_active,
                 self.standby_probe_active_source, self.standby_on_unknown_state,
                 self.standby_periodic_probe_s, self.standby_broadcast, self.wake_enabled,
                 self.wake_active_source, self.pause_on_input_switch,
                 self.pause_resume_on_return, self.input_switch_debounce_ms,
-                self.switch_source_on_resume, self.pause_on_tv_off, self.cec_device,
+                self.switch_source_on_resume, self.cec_device,
                 self.phys_addr, gaming_setting),
             force=True,
         )
         self._log("settings: remote={0} groups={1} wake_key={2} wake_s={3} mute_tv_off={4} "
-                  "keep_music={5}".format(
+                  "keep_music={5} tv_off: videos={6!r} live_tv={7!r}".format(
                       self.remote_enabled, ",".join(sorted(self.remote_groups)) or "none",
                       "0x{0:02x}".format(self.speaker_wake_code)
                       if self.speaker_wake_code else "off",
-                      self.speaker_wake_seconds, self.mute_on_tv_off, self.mute_keep_music),
+                      self.speaker_wake_seconds, self.mute_on_tv_off, self.mute_keep_music,
+                      _TV_OFF_NAMES[self.tv_off_video], _TV_OFF_NAMES[self.tv_off_livetv]),
                   force=True)
 
     def _read_gaming_property(self):
@@ -492,6 +538,7 @@ class CECMonitor(xbmc.Monitor):
             self._tv_power = on
             if on:
                 self._tv_on_epoch += 1
+                self._tv_on_at = now
         self._log("TV power: {0} -> {1} ({2})".format(_power_name(prev), _power_name(on), why),
                   force=True)
         self._kick_watch()
@@ -528,8 +575,10 @@ class CECMonitor(xbmc.Monitor):
         self._power_watch_thread = threading.Thread(
             target=self._power_watch_loop, daemon=True)
         self._power_watch_thread.start()
-        self._log("TV power watchdog started (pause_on_tv_off={0}, mute_on_tv_off={1})".format(
-            self.pause_on_tv_off, self.mute_on_tv_off), force=True)
+        self._log("TV power watchdog started (TV off: videos -> {0}, live TV -> {1}; "
+                  "mute_on_tv_off={2})".format(_TV_OFF_NAMES[self.tv_off_video],
+                                               _TV_OFF_NAMES[self.tv_off_livetv],
+                                               self.mute_on_tv_off), force=True)
 
     def _power_watch_loop(self):
         # One pass a second, or at once when kicked. A pass is cheap in-process checks; the
@@ -554,28 +603,38 @@ class CECMonitor(xbmc.Monitor):
             displayed = self._displayed_pa
             req_due = self._probe_reqs[0] if self._probe_reqs else None
             wake_pending = self._wake_pending_since
+            tv_on_at = self._tv_on_at
         # Cheap info-label checks (no object construction); when idle only the first runs.
         has_media = xbmc.getCondVisibility("Player.HasMedia")
         has_video = has_media and xbmc.getCondVisibility("Player.HasVideo")
         audio_only = has_media and not has_video and xbmc.getCondVisibility("Player.HasAudio")
         paused = has_media and xbmc.getCondVisibility("Player.Paused")
+        live = has_video and xbmc.getCondVisibility("Pvr.IsPlayingTv")
         if audio_only:
             self._music_seen_at = now
         if tv is not False:
             self._off_rechecks = []
+            if displayed == _DISPLAY_OFF and tv and tv_on_at is not None \
+                    and now - tv_on_at >= _LEFTOVER_OFF_S:
+                self._forget_leftover_off()
+                displayed = None
         if wake_pending is not None:
             self._settle_pending_wake(now - wake_pending, tv, has_media, has_video, audio_only)
 
         mute_on = self.mute_on_tv_off and self._follower_mode == _CEC_MODE_EXCL
-        # Today's pause path: a video plays and the TV should be showing Kodi.
-        pause_watch = self.pause_on_tv_off and has_video and not paused \
-            and displayed == self.phys_addr
+        choice = self._tv_off_choice(live) if has_video else _TV_OFF_KEEP
+        # A video plays on Kodi's input: the TV-off action should follow within ~2 s.
+        pause_watch = choice != _TV_OFF_KEEP and not paused and displayed == self.phys_addr
+        # Video the TV-off action would still act on: paused (stop choices), or playing while the
+        # TV shows another or an unknown input. Checked on the slow cadence, mute or not.
+        stop_watch = choice != _TV_OFF_KEEP and not pause_watch \
+            and (not paused or choice in _TV_OFF_STOPS)
         # Something audible that the mute would silence.
         mute_watch = mute_on and tv is not False and has_media and not paused \
             and not (audio_only and self.mute_keep_music)
         if pause_watch or mute_watch:
             interval, fast = _TV_WATCH_TICK_S, True
-        elif mute_on:
+        elif mute_on or stop_watch:
             fast = False
             if tv is None:
                 interval = _TV_WATCH_TICK_S  # find out quickly after a start
@@ -589,19 +648,24 @@ class CECMonitor(xbmc.Monitor):
             interval = max(interval, _TV_IDLE_PROBE_S)
 
         due = False
+        recheck = None
+        if self._off_rechecks and now >= self._off_rechecks[0]:
+            # The re-checks after an "off" verdict run whatever the cadence (also with the
+            # mute setting off): they undo a wrong "off" (+3 s) and stop playback (stage 2).
+            self._off_rechecks.pop(0)
+            due = True
+            recheck = len(_TV_OFF_RECHECK_S) - len(self._off_rechecks) - 1
         if interval is None:
             if req_due is not None and now >= req_due:
-                if self.pause_on_tv_off or self.switch_source_on_resume:
-                    # Nothing watched now, but the pause / One-Touch-Play paths still want
+                if self._tv_off_acts() or self.switch_source_on_resume:
+                    # Nothing watched now, but the TV-off / One-Touch-Play paths still want
                     # to know (e.g. 5 s after our own standby): one slow probe.
                     interval, due = _TV_IDLE_PROBE_S, True
-                else:
+                elif not due:
                     with self._bus_lock:
                         self._probe_reqs = [t for t in self._probe_reqs if t > now]
         else:
-            due = self._last_probe_at is None or now - self._last_probe_at >= interval
-            if self._off_rechecks and now >= self._off_rechecks[0]:
-                self._off_rechecks.pop(0)
+            if self._last_probe_at is None or now - self._last_probe_at >= interval:
                 due = True
             if req_due is not None and now >= req_due:
                 due = True
@@ -609,7 +673,7 @@ class CECMonitor(xbmc.Monitor):
             with self._bus_lock:
                 self._probe_reqs = [t for t in self._probe_reqs if t > now]
             self._last_probe_at = now
-            self._run_power_probe(fast, tv, pause_watch)
+            self._run_power_probe(fast, tv, pause_watch, recheck)
             now = time.monotonic()
             with self._bus_lock:
                 tv = self._tv_power
@@ -622,9 +686,10 @@ class CECMonitor(xbmc.Monitor):
             self._last_mute_desired = desired
             self._reconcile_mute(desired, why, tv, epoch, now)
 
-    def _run_power_probe(self, fast, tv, pause_watch):
+    def _run_power_probe(self, fast, tv, pause_watch, recheck=None):
         """Probe the TV's power (watchdog thread only: one probe in flight). One "on" answer
-        proves on. "Off" needs two answers in a row and passes _commit_off_verdict."""
+        proves on. "Off" needs two answers in a row and passes _commit_off_verdict. recheck =
+        index of the re-check after an "off" verdict (0 = +3 s) this probe is, else None."""
         started = time.monotonic()
         if self._tv_alive_recent(started):
             return  # the TV just talked to us, so it is on (and held keys delay its reply)
@@ -637,8 +702,13 @@ class CECMonitor(xbmc.Monitor):
         self._unknown_streak = 0
         if first:
             self._set_tv_power(True, "power status on")
+            if recheck == 0:
+                self._undo_wrong_off()
             return
         if tv is False and not pause_watch:
+            if recheck is not None and self._off_since is not None \
+                    and started - self._off_since <= _STAGE2_WINDOW_S:
+                self._settle_tv_off()  # stage 2: still off a few seconds after the change
             return  # still off
         second = self._probe_power(_TV_CONFIRM_TIMEOUT_MS)
         if second is None:
@@ -658,12 +728,17 @@ class CECMonitor(xbmc.Monitor):
     def _commit_off_verdict(self, started, displayed_at):
         """Two probes found no power-status reply. Treat the TV as off unless it showed signs
         of life meanwhile, all in one _bus_lock section, so a message the follower records
-        during the probes is never overwritten (2026-11-21 21:00:02)."""
-        pause_cond = self.pause_on_tv_off and xbmc.getCondVisibility("Player.HasVideo") \
-            and not xbmc.getCondVisibility("Player.Paused")
+        during the probes is never overwritten (2026-11-21 21:00:02). If a video plays and its
+        TV-off choice isn't keep, the displayed input becomes "off" and stage 1 (pause) runs
+        through _pause_eval (which also honours gaming mode). Stage 2 (stop, also of paused
+        video) runs at the re-checks; it marks the input "off" itself when it acts."""
+        has_video = xbmc.getCondVisibility("Player.HasVideo")
+        paused = has_video and xbmc.getCondVisibility("Player.Paused")
+        live = has_video and xbmc.getCondVisibility("Pvr.IsPlayingTv")
+        choice = self._tv_off_choice(live) if has_video else _TV_OFF_KEEP
         now = time.monotonic()
         reason = None
-        pause = False
+        act = False
         prev_power = prev_pa = None
         with self._bus_lock:
             alive = self._tv_alive_at
@@ -678,8 +753,8 @@ class CECMonitor(xbmc.Monitor):
                 prev_power = self._tv_power
                 self._tv_power = False
                 prev_pa = self._displayed_pa
-                pause = pause_cond and prev_pa == self.phys_addr
-                if pause:  # today's TV-off pause (what _update_displayed did)
+                act = choice != _TV_OFF_KEEP and not paused and prev_pa != _DISPLAY_OFF
+                if act:
                     self._displayed_pa = _DISPLAY_OFF
                     self._displayed_at = now
                     self._bus_pa_at = now
@@ -689,10 +764,14 @@ class CECMonitor(xbmc.Monitor):
             return
         self._off_rechecks = [now + delay for delay in _TV_OFF_RECHECK_S]
         if prev_power is not False:
+            self._off_since = now
+        self._off_prev_pa = prev_pa if act else None
+        if prev_power is not False:
             self._log("TV power: {0} -> off (no power-status reply)".format(
                 _power_name(prev_power)), force=True)
-        if pause:
-            self._log("TV is off while a video plays on Kodi -> pausing", force=True)
+        if act:
+            self._log("TV is off while Kodi plays {0} -> {1}".format(
+                "live TV" if live else "a video", _TV_OFF_NAMES[choice]), force=True)
             self._on_display_changed(prev_pa, _DISPLAY_OFF, "TV-off")
 
     def _probe_power(self, timeout_ms):
@@ -843,6 +922,7 @@ class CECMonitor(xbmc.Monitor):
             self._note_tv_message(opcode, msg, length)
         if opcode in (OP_USER_CONTROL_PRESSED, OP_USER_CONTROL_RELEASED):
             if initiator == _LA_TV and opcode == OP_USER_CONTROL_PRESSED and length >= 3:
+                self._note_key_shows_kodi()
                 self._on_remote_key(msg[2])
             return
         if opcode == OP_GIVE_DEVICE_POWER_STATUS and destination != _LA_BROADCAST \
@@ -1075,6 +1155,8 @@ class CECMonitor(xbmc.Monitor):
     # ------------------------------------------------------------ screensaver hooks
     def onScreensaverActivated(self):
         self._cancel_standby_timer()
+        with self._state_lock:
+            self._own_stop_token = None  # a later close is not caused by an earlier stop
         if not self.standby_enabled:
             self._log("screensaver activated; TV standby disabled in settings")
             return
@@ -1104,6 +1186,11 @@ class CECMonitor(xbmc.Monitor):
         tv_off = self._tv_believed_off()
         if tv_off:
             self._request_probe()
+        if self._take_own_stop_token():
+            # Every Kodi stop closes the screensaver; ours, with the TV off, is no "user back".
+            self._log("screensaver closed by our own stop while the TV is off -> leaving the "
+                      "TV off", force=True)
+            return
         if not self.wake_enabled:
             self._log("screensaver dismissed; TV wake disabled in settings")
             return
@@ -1193,7 +1280,9 @@ class CECMonitor(xbmc.Monitor):
 
     # ------------------------------------------------------ pause on input switch
     def _schedule_pause_eval(self, pa_str):
-        if not self.pause_on_input_switch or self._stopping:
+        # Every displayed-input change: the input-switch setting only gates _maybe_pause, so
+        # TV-off actions and the return to Kodi work with it off too.
+        if self._stopping:
             return
         debounce = max(0, self.input_switch_debounce_ms) / 1000.0
         with self._pause_lock:
@@ -1210,37 +1299,262 @@ class CECMonitor(xbmc.Monitor):
             if pa_str == self._acted_pa:
                 return
             self._acted_pa = pa_str
+        if self._stopping:
+            return
         try:
             if pa_str == self.phys_addr:
                 self._maybe_resume()
-            else:
+            elif pa_str == _DISPLAY_OFF:
+                self._tv_off_stage1()
+            elif pa_str is not None:
                 self._maybe_pause(pa_str)
         except Exception as exc:
             self._log("pause/resume eval failed: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
 
     def _maybe_pause(self, pa_str):
-        if self._read_gaming_property():
+        """The TV switched to another input (pause timer thread)."""
+        if not self.pause_on_input_switch or self._read_gaming_property():
             return
-        player = xbmc.Player()
-        if player.isPlayingVideo() and not xbmc.getCondVisibility("Player.Paused"):
-            player.pause()
+        if not xbmc.getCondVisibility("Player.HasVideo") \
+                or xbmc.getCondVisibility("Player.Paused"):
+            return
+        item = self._video_item()
+        if item is None or item.paused:
+            return
+        if self._pause_player(item):
             self._we_paused = True
-            reason = ("TV standby" if pa_str == _DISPLAY_OFF
-                      else "input switched to {0}".format(pa_str))
-            self._log("{0} -> pause Kodi playback".format(reason), force=True)
+            self._log("input switched to {0} -> pause Kodi playback".format(pa_str), force=True)
+        else:
+            self._log("input switched to {0}, but {1} can't be paused -> it keeps playing"
+                      .format(pa_str, self._item_name(item)), force=True)
 
     def _maybe_resume(self):
+        """The TV shows Kodi's input again (pause timer thread): tune in a live channel the
+        add-on stopped, or resume the add-on's own pause."""
+        with self._pause_lock:
+            channel, self._retune_channel = self._retune_channel, None
+        if channel is not None:
+            self._we_paused = False
+            self._retune(channel)
+            return
         if not self.pause_resume_on_return:
             self._we_paused = False
             return
-        if self._we_paused and xbmc.getCondVisibility("Player.Paused") \
-                and xbmc.Player().isPlaying():
-            xbmc.Player().pause()
-            self._log("input returned to Kodi -> resume playback", force=True)
+        if self._we_paused and xbmc.getCondVisibility("Player.Paused"):
+            item = self._video_item()
+            if item is not None:
+                try:
+                    self._jsonrpc("Player.PlayPause", {"playerid": item.playerid, "play": True})
+                except Exception as exc:
+                    self._log("resume failed: {0}".format(exc), xbmc.LOGWARNING, force=True)
+                else:
+                    self._log("input returned to Kodi -> resume playback", force=True)
         self._we_paused = False
 
+    # --------------------------------------------------------------- TV-off action
+    def _tv_off_choice(self, live):
+        return self.tv_off_livetv if live else self.tv_off_video
+
+    def _tv_off_acts(self):
+        return self.tv_off_video != _TV_OFF_KEEP or self.tv_off_livetv != _TV_OFF_KEEP
+
+    def _tv_off_blocked(self):
+        return self._stopping or self._quitting or self._read_gaming_property()
+
+    def _video_item(self):
+        """The video Kodi has loaded (JSON-RPC), or None."""
+        try:
+            players = self._jsonrpc("Player.GetActivePlayers", {})
+        except Exception as exc:
+            self._log("reading the active player failed: {0}".format(exc),
+                      xbmc.LOGWARNING, force=True)
+            return None
+        playerid = next((p.get("playerid") for p in players if p.get("type") == "video"), None)
+        if playerid is None:
+            return None
+        try:
+            item = self._jsonrpc("Player.GetItem", {"playerid": playerid}).get("item") or {}
+        except Exception as exc:
+            self._log("reading the playing item failed: {0}".format(exc),
+                      xbmc.LOGWARNING, force=True)
+            item = {}
+        live = item.get("type") == "channel"
+        channel = item.get("id") if live and isinstance(item.get("id"), int) else None
+        return _VideoItem(playerid, live, channel, xbmc.getCondVisibility("Player.Paused"))
+
+    @staticmethod
+    def _item_name(item):
+        if item.live:
+            return "live TV channel {0}".format(item.channel) if item.channel is not None \
+                else "live TV"
+        return "the video"
+
+    def _pause_player(self, item):
+        """Pause through JSON-RPC (idempotent, releases Python's lock). False if the stream
+        can't be paused (Player.PauseEnabled) or Kodi refused."""
+        if not xbmc.getCondVisibility("Player.PauseEnabled"):
+            return False
+        try:
+            self._jsonrpc("Player.PlayPause", {"playerid": item.playerid, "play": False})
+        except Exception as exc:
+            self._log("pause failed: {0}".format(exc), xbmc.LOGWARNING, force=True)
+            return False
+        return True
+
+    def _stop_player(self, item, retune):
+        """Stop through JSON-RPC. retune: tune this live channel in again when the TV is back
+        on Kodi. Kodi's stop closes the screensaver: with the TV off that close is ours, so
+        onScreensaverDeactivated must not wake the TV for it (one-shot token)."""
+        channel = item.channel if retune else None
+        with self._pause_lock:
+            self._retune_channel = channel
+        if xbmc.getCondVisibility("System.ScreenSaverActive") and self._tv_believed_off():
+            with self._state_lock:
+                self._own_stop_token = time.monotonic() + _OWN_STOP_TOKEN_S
+        try:
+            self._jsonrpc("Player.Stop", {"playerid": item.playerid})
+        except Exception as exc:
+            with self._state_lock:
+                self._own_stop_token = None
+            with self._pause_lock:
+                self._retune_channel = None
+            self._log("stop failed: {0}".format(exc), xbmc.LOGWARNING, force=True)
+            return
+        self._we_paused = False
+        self._log("TV still off -> stopped {0}{1}".format(
+            self._item_name(item),
+            "; it tunes in again when the TV is back on Kodi" if channel is not None else ""),
+            force=True)
+
+    def _tv_off_stage1(self):
+        """Stage 1 (pause timer thread): the TV just went off. Every choice but keep pauses
+        what plays; a stream that can't be paused keeps playing until stage 2."""
+        if self._tv_off_blocked():
+            return
+        item = self._video_item()
+        if item is None or item.paused:
+            return
+        choice = self._tv_off_choice(item.live)
+        if choice == _TV_OFF_KEEP:
+            return
+        if self._pause_player(item):
+            self._we_paused = True
+            self._log("TV off -> paused {0}".format(self._item_name(item)), force=True)
+        else:
+            self._log("TV off, but {0} can't be paused -> stopping it if the TV is still off "
+                      "in a few seconds".format(self._item_name(item)), force=True)
+
+    def _settle_tv_off(self):
+        """Stage 2 (watchdog): a re-check a few seconds after a real change to "off" still
+        finds the TV off. The stop choices stop the video, paused or not; anything that
+        started since the verdict (PseudoTV's next programme) gets its choice too."""
+        if self._tv_off_blocked():
+            return
+        item = self._video_item()
+        if item is None:
+            return
+        choice = self._tv_off_choice(item.live)
+        if choice == _TV_OFF_KEEP:
+            return
+        if choice == _TV_OFF_PAUSE:
+            if item.paused:
+                return
+            if self._pause_player(item):
+                self._mark_tv_off_acted()
+                self._we_paused = True
+                self._log("TV still off -> paused {0}".format(self._item_name(item)),
+                          force=True)
+                return
+            retune = item.live  # can't pause: stop instead, live TV tunes in again on return
+        else:
+            retune = item.live and choice == _TV_OFF_STOP_RETUNE
+        self._mark_tv_off_acted()
+        self._stop_player(item, retune)
+
+    def _mark_tv_off_acted(self):
+        """Stage 2 acted on video the verdict left alone (it started afterwards): record the
+        input as "off" like the verdict would have, so the return to Kodi resumes / tunes in."""
+        now = time.monotonic()
+        with self._bus_lock:
+            prev = self._displayed_pa
+            if prev != _DISPLAY_OFF:
+                self._displayed_pa = _DISPLAY_OFF
+                self._displayed_at = now
+                self._bus_pa_at = now
+        with self._pause_lock:
+            self._pending_pa = self._acted_pa = _DISPLAY_OFF
+        if prev != _DISPLAY_OFF:
+            self._log("bus: TV-off -> active source = {0} (was {1})".format(
+                _DISPLAY_OFF, prev or "none"), force=True)
+
+    def _undo_wrong_off(self):
+        """Watchdog: the +3 s re-check after an acting "off" verdict found the TV on, with no
+        input message since. The TV never went off: put its input back, which resumes our
+        pause (when the input was Kodi's). Later than that, a real off-and-on is plausible
+        (the TV boots for 1-6 s) and its own messages decide."""
+        prev, self._off_prev_pa = self._off_prev_pa, None
+        self._off_since = None
+        if prev is None or prev == _DISPLAY_OFF:
+            return
+        with self._bus_lock:
+            still_off = self._displayed_pa == _DISPLAY_OFF
+        if still_off:
+            self._log("the TV answered right after an \"off\" reading -> it never went off, "
+                      "back to {0}".format(prev), force=True)
+            self._update_displayed(prev, "TV still on (wrong off)", from_bus=False)
+
+    def _forget_leftover_off(self):
+        """Watchdog: the TV has been on a while but never said which input it shows. Stop
+        treating it as "off" (silently: no pause or resume), so the next TV-off is acted on."""
+        with self._bus_lock:
+            if self._displayed_pa != _DISPLAY_OFF:
+                return
+            self._displayed_pa = None
+            self._displayed_at = time.monotonic()
+        with self._pause_lock:
+            if self._acted_pa == _DISPLAY_OFF:
+                self._acted_pa = None
+        self._log("the TV is on but hasn't said which input it shows -> input unknown",
+                  force=True)
+
+    def _note_key_shows_kodi(self):
+        """Follower thread: the TV only forwards remote keys to the input it shows. If that
+        input was "off" or unknown, it is Kodi's (a pending resume or tune-in then runs)."""
+        with self._bus_lock:
+            displayed = self._displayed_pa
+        if displayed is None or displayed == _DISPLAY_OFF:
+            self._update_displayed(self.phys_addr, "TV remote key", from_bus=True)
+
+    def _retune(self, channel):
+        """Tune in the live channel the add-on stopped when the TV went off (once)."""
+        if self._tv_off_blocked():
+            self._log("not tuning in channel {0} again (gaming mode or stopping)"
+                      .format(channel), force=True)
+            return
+        if xbmc.getCondVisibility("Player.HasMedia"):
+            self._log("TV back on Kodi, but something else plays -> not tuning in channel {0}"
+                      .format(channel), force=True)
+            return
+        try:
+            self._jsonrpc("Player.Open", {"item": {"channelid": channel}})
+        except Exception as exc:
+            self._log("tuning in channel {0} again failed: {1}".format(channel, exc),
+                      xbmc.LOGWARNING, force=True)
+            return
+        self._log("TV back on Kodi -> tuning in live TV channel {0} again".format(channel),
+                  force=True)
+
+    def _take_own_stop_token(self):
+        with self._state_lock:
+            token, self._own_stop_token = self._own_stop_token, None
+        return token is not None and time.monotonic() < token
+
     def _on_playback_started(self):
+        # Something new plays: a pending "tune in again" or "resume our pause" is obsolete.
+        with self._pause_lock:
+            self._retune_channel = None
+        self._we_paused = False
         # New playback: re-evaluate the mute. If we think the TV is off, check now so a wrong
         # "off" can't keep a video silent - not for kept music, whose mute comes off anyway.
         if self._tv_believed_off() and not (self._music_keeps_tv_off_mode()
@@ -1751,6 +2065,8 @@ class CECMonitor(xbmc.Monitor):
         back a mute this add-on holds."""
         deadline = time.monotonic() + _SHUTDOWN_BUDGET_S
         self._stopping = True  # a pass that outlives the joins below must not mute or pause
+        with self._pause_lock:
+            self._retune_channel = None
         self._power_watch_stop.set()
         self._watch_kick.set()
         self._follower_stop.set()

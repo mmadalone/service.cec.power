@@ -424,7 +424,7 @@ def test_music_start_unmutes_without_waiting_for_a_probe(env):
 
 # ------------------------------------------------ video right after music: muted at once
 def test_video_right_after_music_is_muted_at_once(env):
-    mon = tv_goes_off(env, pause_on_tv_off=False)
+    mon = tv_goes_off(env, tv_off_video=0, tv_off_livetv=0)
     env.play_music()
     mon._on_playback_started()
     env.run(3)

@@ -65,7 +65,8 @@ def test_pause_only_and_idle_never_probes(env):
 
 
 def test_requests_are_dropped_when_nothing_is_watched(env):
-    mon = env.start(mute_on_tv_off=False, pause_on_tv_off=False, switch_source_on_resume=False)
+    mon = env.start(mute_on_tv_off=False, tv_off_video=0, tv_off_livetv=0,
+                    switch_source_on_resume=False)
     mon._request_probe()
     env.step()
     assert env.tv.probes == []
@@ -230,7 +231,7 @@ def test_unknown_probe_never_changes_the_state(env):
     assert mon._tv_power is True
 
 
-# ------------------------------------------------------------- pause path (unchanged)
+# ------------------------------------------------------------- TV-off pause (videos)
 def test_video_on_kodi_tv_off_pauses_and_mutes(env):
     mon = learn_on(env)
     mon._displayed_pa = "1.0.0.0"
@@ -242,12 +243,13 @@ def test_video_on_kodi_tv_off_pauses_and_mutes(env):
     assert mon._displayed_pa == "off"
     assert env.kodi.pauses == 1
     assert env.kodi.ae_muted is True
-    assert "TV is off while a video plays on Kodi -> pausing" in env.log_text()
+    assert "TV is off while Kodi plays a video -> pause" in env.log_text()
+    assert "TV off -> paused the video" in env.log_text()
 
 
-def test_pause_off_mute_on_mutes_without_pausing(env):
+def test_keep_playing_mute_on_mutes_without_pausing(env):
     mon = learn_on(env)
-    env.kodi.settings["pause_on_tv_off"] = False
+    env.kodi.settings["tv_off_video"] = 0
     mon.onSettingsChanged()
     mon._displayed_pa = "1.0.0.0"
     env.play_video()

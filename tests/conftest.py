@@ -46,7 +46,8 @@ DEFAULT_SETTINGS = {
     "pause_resume_on_return": True,
     "input_switch_debounce_ms": 400,
     "switch_source_on_resume": True,
-    "pause_on_tv_off": True,
+    "tv_off_video": 1,       # pause
+    "tv_off_livetv": 3,      # stop + tune in again
     "mute_on_tv_off": True,
     "mute_keep_music": True,
     "remote_enabled": True,
@@ -156,6 +157,77 @@ class FakeKodi:
         self.profile_dir = None
         self.kodi_settings = {"screensaver.disableforaudio": True}
         self.player_events = []        # Player callbacks queued for the Monitor's thread
+        self.monitor_events = []       # Monitor callbacks (screensaver) queued likewise
+        # The playing item as Player.GetItem reports it (a PVR channel: type "channel" + id).
+        self.item = {"type": "unknown", "label": "a video"}
+        self.channels = None           # valid PVR channel ids for Player.Open (None = any)
+        self.stops = 0
+        self.opens = []
+
+    # --- PlayListPlayer: TMSG_MEDIA_STOP / PLAY / PAUSE / UNPAUSE wake the screensaver
+    def _wake_screensaver(self):
+        if self.infobools.get("System.ScreenSaverActive"):
+            self.infobools["System.ScreenSaverActive"] = False
+            self.monitor_events.append("onScreensaverDeactivated")
+
+    @staticmethod
+    def _error(code, message):
+        return {"id": 1, "jsonrpc": "2.0", "error": {"code": code, "message": message}}
+
+    def _player(self, method, params):
+        """Kodi 21.3 PlayerOperations for the video player (id 1); None = not a player call."""
+        has_video = self.infobools.get("Player.HasVideo", False)
+        has_media = self.infobools.get("Player.HasMedia", False)
+        if method == "Player.GetActivePlayers":
+            if has_video:
+                return [{"playerid": 1, "playertype": "internal", "type": "video"}]
+            if has_media:
+                return [{"playerid": 0, "playertype": "internal", "type": "audio"}]
+            return []
+        if method == "Player.Open":
+            channel = params["item"].get("channelid")
+            if self.channels is not None and channel not in self.channels:
+                return self._error(-32602, "Invalid params.")
+            self.opens.append(channel)
+            self._wake_screensaver()
+            self.infobools.update({"Player.HasMedia": True, "Player.HasVideo": True,
+                                   "Player.HasAudio": False, "Player.Paused": False,
+                                   "Pvr.IsPlayingTv": True, "Player.PauseEnabled": True})
+            self.item = {"type": "channel", "id": channel, "label": "channel"}
+            self.player_events.append("onAVStarted")
+            return "OK"
+        if method not in ("Player.GetItem", "Player.PlayPause", "Player.Stop"):
+            return None
+        if not has_media or (params.get("playerid") == 1) != has_video:
+            return self._error(-32100, "Failed to execute method.")
+        if method == "Player.GetItem":
+            return {"item": dict(self.item)}
+        if method == "Player.Stop":
+            self.stops += 1
+            self._wake_screensaver()
+            for key in ("Player.HasMedia", "Player.HasVideo", "Player.HasAudio",
+                        "Player.Paused", "Pvr.IsPlayingTv", "Player.PauseEnabled"):
+                self.infobools[key] = False
+            self.item = {"type": "unknown", "label": ""}
+            self.player_events.append("onPlayBackStopped")
+            return "OK"
+        # Player.PlayPause: CanPause() first, then pause only if playing / unpause only if
+        # paused (TMSG_MEDIA_PAUSE / UNPAUSE, which wake the screensaver).
+        if not self.infobools.get("Player.PauseEnabled", True):
+            return self._error(-32100, "Failed to execute method.")
+        paused = self.infobools.get("Player.Paused", False)
+        play = params.get("play", "toggle")
+        if (play is False or play == "toggle") and not paused:
+            self.pauses += 1
+            self._wake_screensaver()
+            self.infobools["Player.Paused"] = True
+            self.player_events.append("onPlayBackPaused")
+        elif (play is True or play == "toggle") and paused:
+            self.pauses += 1
+            self._wake_screensaver()
+            self.infobools["Player.Paused"] = False
+            self.player_events.append("onPlayBackResumed")
+        return {"speed": 0 if self.infobools["Player.Paused"] else 1}
 
     # --- ApplicationVolumeHandling (Kodi 21.3)
     def _announce(self):
@@ -201,6 +273,11 @@ class FakeKodi:
         if method == "Settings.GetSettingValue":
             return {"id": 1, "jsonrpc": "2.0",
                     "result": {"value": self.kodi_settings[params["setting"]]}}
+        result = self._player(method, params)
+        if isinstance(result, dict) and "error" in result:
+            return result
+        if result is not None:
+            return {"id": 1, "jsonrpc": "2.0", "result": result}
         return {"id": 1, "jsonrpc": "2.0", "error": {"code": -32601, "message": "nope"}}
 
     def builtin(self, command, wait=False):
@@ -299,7 +376,12 @@ def make_modules(kodi, clock):
     xbmc.LOGDEBUG, xbmc.LOGINFO, xbmc.LOGWARNING, xbmc.LOGERROR = (
         LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR)
     xbmc.log = lambda msg, level=LOGDEBUG: kodi.logs.append((level, msg))
-    xbmc.getCondVisibility = lambda cond: bool(kodi.infobools.get(cond, False))
+    def get_cond_visibility(cond):
+        if kodi.call_guard:
+            kodi.call_guard("getCondVisibility({0})".format(cond))
+        return bool(kodi.infobools.get(cond, False))
+
+    xbmc.getCondVisibility = get_cond_visibility
     xbmc.executeJSONRPC = lambda request: json.dumps(kodi.jsonrpc(request))
     xbmc.executebuiltin = lambda command, wait=False: kodi.builtin(command, wait)
 
@@ -498,7 +580,8 @@ class Env:
     # --- driving it
     def deliver(self):
         """Run queued Kodi notifications and player callbacks on 'the main thread'."""
-        while self.kodi.notifications or self.kodi.player_events:
+        while self.kodi.notifications or self.kodi.player_events \
+                or self.kodi.monitor_events:
             queued, self.kodi.notifications = self.kodi.notifications, []
             for sender, method, data in queued:
                 self.mon.onNotification(sender, method, data)
@@ -507,6 +590,9 @@ class Env:
                 handler = getattr(self.player, event, None)
                 if handler is not None:
                     handler()
+            events, self.kodi.monitor_events = self.kodi.monitor_events, []
+            for event in events:
+                getattr(self.mon, event)()
 
     def step(self, seconds=1.0):
         """One watchdog pass after `seconds`, as _power_watch_loop would run it."""
@@ -546,17 +632,42 @@ class Env:
         self.bus(0, 15, 0x80, 0x00, 0x00, 0x10, 0x00)
 
     # --- player state (Kodi infobools: Player.HasAudio = audio-only playback)
-    def play_video(self, paused=False):
+    def play_video(self, paused=False, live=False, channel=7, pausable=True):
+        """A video (live=True: PVR TV channel `channel`); pausable = Player.PauseEnabled."""
         self.kodi.infobools.update({"Player.HasMedia": True, "Player.HasVideo": True,
-                                    "Player.HasAudio": False, "Player.Paused": paused})
+                                    "Player.HasAudio": False, "Player.Paused": paused,
+                                    "Pvr.IsPlayingTv": live, "Player.PauseEnabled": pausable})
+        self.kodi.item = ({"type": "channel", "id": channel, "label": "channel"} if live
+                          else {"type": "movie", "id": 3, "label": "a video"})
+
+    def play_live(self, paused=False, channel=7, pausable=True):
+        self.play_video(paused=paused, live=True, channel=channel, pausable=pausable)
 
     def play_music(self, paused=False):
         self.kodi.infobools.update({"Player.HasMedia": True, "Player.HasVideo": False,
-                                    "Player.HasAudio": True, "Player.Paused": paused})
+                                    "Player.HasAudio": True, "Player.Paused": paused,
+                                    "Pvr.IsPlayingTv": False, "Player.PauseEnabled": True})
+        self.kodi.item = {"type": "song", "id": 5, "label": "a song"}
 
     def stop_playback(self):
-        for key in ("Player.HasMedia", "Player.HasVideo", "Player.HasAudio", "Player.Paused"):
+        for key in ("Player.HasMedia", "Player.HasVideo", "Player.HasAudio", "Player.Paused",
+                    "Pvr.IsPlayingTv", "Player.PauseEnabled"):
             self.kodi.infobools[key] = False
+        self.kodi.item = {"type": "unknown", "label": ""}
+
+    def screensaver(self, active):
+        """Kodi starts or closes the screensaver (and calls the Monitor)."""
+        self.kodi.infobools["System.ScreenSaverActive"] = active
+        if active:
+            self.mon.onScreensaverActivated()
+        else:
+            self.mon.onScreensaverDeactivated()
+
+    def join_pause_timer(self):
+        timer = self.mon._pause_timer
+        if timer is not None:
+            timer.join(2)
+        self.deliver()
 
     # --- reading results
     def mute_builtins(self):

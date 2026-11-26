@@ -92,14 +92,10 @@ msgctxt "#30054"
 msgid "Switch TV back to Kodi when playback resumes"
 msgstr ""
 
-msgctxt "#30055"
-msgid "Pause playback when the TV is turned off"
-msgstr ""
-
 #. group: Mute while the TV is off. For setups where Kodi's sound goes to speakers
 #. (DAC, USB audio) rather than through the TV, so Kodi stays audible with the TV off.
 msgctxt "#30080"
-msgid "Mute while the TV is off"
+msgid "When the TV is turned off"
 msgstr ""
 
 msgctxt "#30081"
@@ -108,6 +104,30 @@ msgstr ""
 
 msgctxt "#30082"
 msgid "Keep music playing out loud while the TV is off (and don't turn the TV on for it)"
+msgstr ""
+
+msgctxt "#30083"
+msgid "Videos (films, episodes, recordings, replays)"
+msgstr ""
+
+msgctxt "#30084"
+msgid "Live TV channels"
+msgstr ""
+
+msgctxt "#30085"
+msgid "Keep playing"
+msgstr ""
+
+msgctxt "#30086"
+msgid "Pause"
+msgstr ""
+
+msgctxt "#30087"
+msgid "Stop"
+msgstr ""
+
+msgctxt "#30088"
+msgid "Stop, and tune in again when the TV is back on Kodi"
 msgstr ""
 
 #. group: TV remote. Arrows, OK and Back always go to Kodi while the master toggle is on;
