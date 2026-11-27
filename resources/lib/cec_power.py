@@ -160,6 +160,33 @@ _WAKE_DEFER_MIN_S = 1.0       # screensaver closed with the TV off: look this lo
 _WAKE_DEFER_MAX_S = 15        # ... or, while something is opening, at most this long
 _STARTUP_CHECK_MIN_S = 3      # first-start mute check: not before Kodi's main loop runs ...
 _STARTUP_CHECK_MAX_S = 30     # ... and at the latest this long after start
+# Start-up switch (setting startup_switch_if_on): at a real Kodi start, if the TV is on and its
+# input is unknown, send <Active Source> (never <Image View On>: a TV still going to standby after
+# Kodi's stop must not be woken). Decided on power checks at +10, +20 and +30 s after start, so a
+# TV still answering "on" while it shuts down isn't caught; then give up (_STARTUP_CHECK_MAX_S).
+_STARTUP_SWITCH_SETTLE_S = 10
+_STARTUP_SWITCH_STEP_S = 10
+# Home window property set at the first start in a Kodi run: an add-on update or reinstall
+# finds it set (it lives as long as Kodi), so only a real Kodi start switches the TV.
+_STARTED_PROPERTY = _ADDON_ID + ".started"
+# ... and Kodi's own process must be younger than this (an add-on installed, enabled or updated
+# from an older version in a running Kodi finds the property unset too). Kodi starts its
+# services within seconds.
+_KODI_START_MAX_AGE_S = 60
+
+
+def _kodi_process_age():
+    """Seconds since Kodi's process started (the add-on runs inside it), or None if Linux
+    can't tell: /proc/self/stat field 22 (start time in clock ticks after boot) and
+    /proc/uptime."""
+    try:
+        with open("/proc/self/stat", encoding="ascii") as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+        with open("/proc/uptime", encoding="ascii") as uptime:
+            up = float(uptime.read().split()[0])
+        return up - int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
 _SHUTDOWN_BUDGET_S = 4.0      # Kodi gives a stopping service 5 s
 # In the add-on's profile folder: "held" (this add-on's mute is on) or "released", plus
 # "override" while the user unmuted during the current TV-off period. Kodi may have saved this
@@ -485,6 +512,24 @@ class CECMonitor(xbmc.Monitor):
 
         self._home_window = xbmcgui.Window(_HOME_WINDOW_ID)
         self._read_settings()
+        # Start-up switch: armed once per Kodi run, before the threads start; only the
+        # watchdog reads and clears it afterwards.
+        self._startup_switch_pending = False
+        self._startup_switch_checks = []
+        kodi_age = _kodi_process_age()
+        if self._home_window.getProperty(_STARTED_PROPERTY) \
+                or (kodi_age is not None and kodi_age > _KODI_START_MAX_AGE_S):
+            self._home_window.setProperty(_STARTED_PROPERTY, "1")
+            if self.startup_switch_if_on:
+                self._log("start-up switch: not a Kodi start (add-on restarted) -> skipped",
+                          force=True)
+        else:
+            self._home_window.setProperty(_STARTED_PROPERTY, "1")
+            if self.startup_switch_if_on:
+                self._startup_switch_pending = True
+                self._startup_switch_checks = [
+                    self._started_at + _STARTUP_SWITCH_SETTLE_S + n * _STARTUP_SWITCH_STEP_S
+                    for n in range(3)]
         self._start_follower()
         self._start_power_watch()
 
@@ -511,6 +556,7 @@ class CECMonitor(xbmc.Monitor):
                 self._retune_channel = None  # the new choice never tunes in again
         self.mute_on_tv_off = _setting_bool(addon, "mute_on_tv_off", True)
         self.mute_keep_music = _setting_bool(addon, "mute_keep_music", True)
+        self.startup_switch_if_on = _setting_bool(addon, "startup_switch_if_on", True)
         self.remote_enabled = addon.getSettingBool("remote_enabled")
         self.remote_groups = frozenset(g for g in _REMOTE_GROUPS if addon.getSettingBool(g))
         self.speaker_wake_code = _WAKE_KEYS.get(addon.getSettingInt("speaker_wake_key"))
@@ -537,12 +583,13 @@ class CECMonitor(xbmc.Monitor):
             force=True,
         )
         self._log("settings: remote={0} groups={1} wake_key={2} wake_s={3} mute_tv_off={4} "
-                  "keep_music={5} tv_off: videos={6!r} live_tv={7!r}".format(
+                  "keep_music={5} tv_off: videos={6!r} live_tv={7!r} startup_switch={8}".format(
                       self.remote_enabled, ",".join(sorted(self.remote_groups)) or "none",
                       "0x{0:02x}".format(self.speaker_wake_code)
                       if self.speaker_wake_code else "off",
                       self.speaker_wake_seconds, self.mute_on_tv_off, self.mute_keep_music,
-                      _TV_OFF_NAMES[self.tv_off_video], _TV_OFF_NAMES[self.tv_off_livetv]),
+                      _TV_OFF_NAMES[self.tv_off_video], _TV_OFF_NAMES[self.tv_off_livetv],
+                      self.startup_switch_if_on),
                   force=True)
 
     def _read_gaming_property(self):
@@ -800,15 +847,27 @@ class CECMonitor(xbmc.Monitor):
                 due = True
             if req_due is not None and now >= req_due:
                 due = True
-        if due and self._adapter_ready.is_set():
+        startup_check = False
+        if self._startup_switch_pending:
+            why = self._startup_switch_gate()
+            if why is not None:
+                self._end_startup_switch(why)
+            else:
+                while self._startup_switch_checks and now >= self._startup_switch_checks[0]:
+                    self._startup_switch_checks.pop(0)
+                    startup_check = True
+        answered_on = False
+        if (due or startup_check) and self._adapter_ready.is_set():
             with self._bus_lock:
                 self._probe_reqs = [t for t in self._probe_reqs if t > now]
             self._last_probe_at = now
-            self._run_power_probe(fast, tv, pause_watch, recheck)
+            answered_on = self._run_power_probe(fast, tv, pause_watch, recheck)
             now = time.monotonic()
             with self._bus_lock:
                 tv = self._tv_power
                 epoch = self._tv_on_epoch
+        if startup_check and self._startup_switch_pending:
+            self._finish_startup_check(answered_on)
 
         desired, why = self._mute_desired(tv, has_video, audio_only, now)
         retry_due = 0.0 < self._mute_retry_after <= now
@@ -820,22 +879,24 @@ class CECMonitor(xbmc.Monitor):
     def _run_power_probe(self, fast, tv, pause_watch, recheck=None):
         """Probe the TV's power (watchdog thread only: one probe in flight). One "on" answer
         proves on. "Off" needs two answers in a row and passes _commit_off_verdict. recheck =
-        index of the re-check after an "off" verdict (0 = +3 s) this probe is, else None."""
+        index of the re-check after an "off" verdict (0 = +3 s) this probe is, else None.
+        Returns True only if a probe in this call answered "on" (the start-up switch needs a
+        fresh answer, not a stored state)."""
         started = time.monotonic()
         if self._tv_alive_recent(started):
-            return  # the TV just talked to us, so it is on (and held keys delay its reply)
+            return False  # the TV just talked to us, so it is on (held keys delay its reply)
         with self._bus_lock:
             displayed_at = self._displayed_at
         first = self._probe_power(_TV_REPLY_TIMEOUT_MS if fast else _TV_CONFIRM_TIMEOUT_MS)
         if first is None:
             self._note_unknown_probe()
-            return
+            return False
         self._unknown_streak = 0
         if first:
             self._set_tv_power(True, "power status on")
             if recheck == 0:
                 self._undo_wrong_off()
-            return
+            return True
         if tv is False and not pause_watch:
             with self._bus_lock:
                 self._off_confirmed_at = time.monotonic()
@@ -843,17 +904,63 @@ class CECMonitor(xbmc.Monitor):
                     and started - self._off_since <= _STAGE2_WINDOW_S:
                 # stage 2: still off a few seconds after the change
                 self._settle_tv_off(started, displayed_at)
-            return  # still off
+            return False  # still off
         if self._power_watch_stop.is_set():
-            return  # stopping: no confirm probe (the kernel's wait can't be cut short)
+            return False  # stopping: no confirm probe (the kernel's wait can't be cut short)
         second = self._probe_power(_TV_CONFIRM_TIMEOUT_MS)
         if second is None:
             self._note_unknown_probe()
-            return
+            return False
         if second:
             self._set_tv_power(True, "power status on")
-            return
+            return True
         self._commit_off_verdict(started, displayed_at)
+        return False
+
+    # ------------------------------------------------------------- start-up switch
+    def _startup_switch_gate(self, after_check=False):
+        """While the start-up switch is pending (watchdog thread): None to go on, or why it ends
+        now ("" = silently). Reads the input and power fresh: a pass's snapshot can be old.
+        after_check: right after a start-up check. Only such a check ends it for "TV off": an
+        older "off" may come from a TV still booting at Kodi start, which answers nothing for a
+        few seconds."""
+        if self._stopping or self._quitting:
+            return ""
+        if not self.startup_switch_if_on:
+            return "skipped (switched off in the settings)"
+        if self._read_gaming_property():
+            return "skipped (gaming mode)"
+        if self._follower_mode == _CEC_MODE:
+            return "skipped (another CEC stack holds the device)"
+        with self._bus_lock:
+            displayed, tv = self._displayed_pa, self._tv_power
+        if displayed == _DISPLAY_OFF or tv is False:
+            return "TV is off -> leaving it off" if after_check else None
+        if displayed is not None:
+            return "not needed, the TV shows {0}".format(displayed)
+        return None
+
+    def _end_startup_switch(self, why):
+        self._startup_switch_pending = False
+        self._startup_switch_checks = []
+        if why:
+            self._log("start-up switch: " + why, force=True)
+
+    def _finish_startup_check(self, answered_on):
+        """After a start-up power check: switch the TV to Kodi if that check found it on and
+        nothing has changed meanwhile; <Active Source> only, never a wake."""
+        why = self._startup_switch_gate(after_check=True)
+        if why is not None:
+            self._end_startup_switch(why)
+        elif answered_on and self._follower_mode == _CEC_MODE_EXCL:
+            # (with the bus reader down, the TV's reaction would go unheard: next check)
+            self._end_startup_switch("")
+            self._fire("active_source", "start-up switch: TV is on, input unknown -> switching "
+                       "it to Kodi (active source)")
+            self._update_displayed(self.phys_addr, "self-claim", from_bus=False)
+        elif not self._startup_switch_checks:
+            self._end_startup_switch("no fresh \"on\" answer in {0} s -> giving up".format(
+                _STARTUP_CHECK_MAX_S))
 
     def _note_unknown_probe(self):
         self._unknown_streak += 1

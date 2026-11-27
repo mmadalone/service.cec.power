@@ -7,6 +7,45 @@ peripheral must be **disabled** (Settings → System → Input → Peripherals; 
 Since 0.7.0 the add-on itself passes the TV remote's keys to Kodi (the UC Remote 3 uses
 JSON-RPC, unaffected).
 
+## Status: v0.9.2 — switch the TV to Kodi at start, if it is on (2026-11-28)
+
+Offline harness in `tests/`: 337 checks (34 new); 22 planted bugs, each caught (plus one that only
+matters together with its twin: the pending flag and the check list each stop forced checks on
+their own). A Fable review of the change and a doc fact-check found problems, fixed below.
+On-device verification pending.
+
+- **Why:** after the reboot on 2026-11-27 the first screensaver standby was skipped
+  (`SUPPRESS_UNKNOWN`) and the screensaver then ran for 1.5 h with the TV on. The systemd start
+  hook switched the TV to Kodi the moment Kodi's process started (21:47:00); the add-on only
+  listened from 21:47:04, so it never heard the TV's input announcement and didn't know Kodi was
+  on screen.
+- **Start-up switch** (setting `startup_switch_if_on`, "When Kodi starts" → "Switch the TV to
+  Kodi if it is on", default on, like Kodi's own `activate_source`):
+  - Armed once per real Kodi start: the Home window property `service.cec.power.started`
+    (lives as long as Kodi) makes an add-on update or reinstall skip it, and so does a Kodi
+    process older than 60 s (`_KODI_START_MAX_AGE_S`, from /proc: an install, enable or update
+    from an older version in a running Kodi finds the property unset).
+  - The watchdog checks the TV's power itself about 10, 20 and 30 s after the add-on started
+    (`_STARTUP_SWITCH_SETTLE_S`, `_STARTUP_SWITCH_STEP_S`; `_STARTUP_CHECK_MAX_S` only supplies
+    the 30 in the give-up line), forced even when nothing else is watched. The switch needs a
+    fresh "on" from such a check (`_run_power_probe` now returns it): on the 2026-11-27 18:32
+    quick restart the TV was still shutting down ~0.8 s after the add-on started (0.5 s after
+    its bus reader started).
+  - On "on" with the input still unknown: `<Active Source>` + self-claim. Never
+    `<Image View On>`: it must not wake a TV still going to standby.
+  - It ends on a known input, gaming mode, the setting off, shared mode, stopping or quitting
+    (checked every pass), on a check that finds the TV off, and after the 30 s check with no
+    fresh "on" or "off".
+  - From the review and the doc check: only a start-up check ends it for "TV off". An earlier
+    "off" reading, e.g. of a TV still booting at Kodi start (it answers nothing for a few
+    seconds), used to end it for good, so the switch never came. With the bus reader
+    restarting it waits for the next check instead of switching unheard (at the 30 s check it
+    gives up).
+- **Behaviour changes:** the TV is switched to Kodi at a Kodi start when it is on and its input
+  unknown (this can pull it off a console unless gaming mode is on, as the old start hook did).
+  Planned with this release on the test box: the systemd hook's start command goes, so after a
+  Kodi restart the TV stays off (the stop hook's standby) until it is turned on.
+
 ## Status: v0.9.1 — standby check gets its answers; CEC device claim retries (2026-11-26)
 
 Offline harness in `tests/`: 303 checks (27 new); 14 planted bugs, each caught. The fake cec-ctl
@@ -355,7 +394,11 @@ Working & confirmed live:
 1. **Ignores a *directed* `<Standby>`** (`--to 0`); honors only **broadcast** "System
    Standby" (`--to 15`). Controlled by the `standby_broadcast` advanced setting (default on).
    Note: broadcast standby powers off *all* CEC devices, so the `SUPPRESS_OTHER_ACTIVE`
-   guard is what protects the console.
+   guard is what protects the console. *Update 2026-11-28:* on 2026-11-27 18:32:53 a systemd
+   hook's directed standby (`cec-ctl --playback --standby --to 0`) did turn the TV off (it sent
+   its own `<Standby>` 3.5 s later). This quirk dates from 0.6.1, before 0.6.4 found that
+   `--playback` on every transmit dropped transmits; it may be outdated. The default stays
+   broadcast until it is re-tested from the add-on.
 2. **Sent no `<Standby>` when powered off** (recorded at 0.6.4) — it just went CEC-quiet. (We removed the
    `OP_STANDBY`→pause handler; a `<Standby>` we *do* receive is the console dropping its
    active-source claim and must NOT pause Kodi.) *Update 2026-11-26:* that day's logs show the
@@ -437,6 +480,8 @@ Working & confirmed live:
   countdown's standby when a probe found the TV off this recently).
 - Taking the CEC device (0.9.1): `_CLAIM_RETRY_S` (5 s: retry a busy device before the shared-mode
   fallback; Kodi's own stop window), `_CLAIM_RETRY_STEP_S` (0.5 s).
+- Start-up switch (0.9.2): `_STARTUP_SWITCH_SETTLE_S` (10 s before the first check),
+  `_STARTUP_SWITCH_STEP_S` (10 s between the three checks; the last at 30 s).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -472,6 +517,8 @@ Working & confirmed live:
   countdown skips its bus queries while the TV is known off; 24 h memory soak test.
 - **0.9.1** — the standby check's question no longer waits in cec-ctl (`-n` before the
   message), so its answer reaches the add-on; a busy CEC device is retried for 5 s before the shared-mode fallback.
+- **0.9.2** — at a real Kodi start, a TV that is on is switched to Kodi (`<Active Source>`, never a
+  wake) so the input is known for the first standby.
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 

@@ -10,7 +10,7 @@ built-in CEC support:
 - It can also mute Kodi while the TV is off (on by default). That is meant for setups where
   Kodi's sound goes to separate speakers rather than through the TV.
 
-Version 0.9.1 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
+Version 0.9.2 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
 
 > **Tested on one setup only:**
 > - Raspberry Pi 5 with Raspberry Pi OS (Debian 13 "trixie")
@@ -50,11 +50,13 @@ Version 0.9.1 · License: GPL-2.0-or-later · [Changelog and engineering notes](
 - **Speaker wake.** Hold a colour button (red by default) for a second, or trigger it from a
   script: Kodi's volume goes to 100 % for a few seconds (3 by default), then back. This wakes
   speakers that go to sleep on silence.
-- **Gaming mode.** A switch that suspends TV standby, pausing, stopping and tuning in again,
-  for example while you play on a console. It can be toggled with `RunScript`.
+- **Gaming mode.** A switch that suspends TV standby, pausing, stopping, tuning in again and the
+  start-up switch, for example while you play on a console. It can be toggled with `RunScript`.
 
-The add-on doesn't turn the TV on or switch its input when Kodi starts, and doesn't put the TV
-in standby when Kodi quits.
+When Kodi starts, if the TV is already on and the add-on doesn't know which input it shows, the
+add-on switches the TV to Kodi (setting "Switch the TV to Kodi if it is on", on by default; not
+in gaming mode). It never turns the TV on at start, and doesn't put the TV in standby when Kodi
+quits.
 
 ## Requirements
 
@@ -121,6 +123,7 @@ All settings are in the add-on's settings dialog. Changes apply when the dialog 
 |---|---|---|
 | TV standby on screensaver | Standby on or off, the delay, and the safety checks | On, 5 min, only when the TV shows Kodi |
 | TV wake on dismiss | Wake the TV when the screensaver closes, and switch its input | On, on |
+| When Kodi starts | Switch the TV to Kodi if it is on | On |
 | Pause on TV source switch | Pause on an input switch, resume on return, switch the TV to Kodi when you resume | All on |
 | When the TV is turned off | What happens to videos and to live TV; mute; keep music audible | Pause; stop and tune in again; on; on |
 | TV remote | Forward the TV remote's keys, by button group | All on |
@@ -195,11 +198,14 @@ The Philips TV's CEC quirks that shaped this design are listed in [CHANGELOG.md]
   leaves the TV off. Until Kodi's screensaver starts again, input that reaches Kodi without
   going through the TV (a phone app, a network remote, a keyboard) doesn't turn the TV on. The
   TV's own power button does.
-- **First standby after a restart.** After Kodi starts, the add-on doesn't know which input the
-  TV shows until a device announces one (the TV, or another device, also as an answer to the
+- **First standby after a restart.** After Kodi starts, the add-on knows which input the TV
+  shows once a device announces one (the TV, or another device, also as an answer to the
   active-source question), a TV-remote key is pressed, or the add-on itself switches the TV to
-  Kodi. Until then the screensaver standby is skipped. The setting "Send standby even
-  when active source is unknown" changes that.
+  Kodi. With "Switch the TV to Kodi if it is on" (on by default), a TV that is on is switched to
+  Kodi at the first of its checks (about 10, 20 and 30 seconds after the add-on starts) that
+  finds it on. The tested TV announces its input when it is turned on. Until one of these
+  happens, the screensaver standby is skipped. The setting "Send standby
+  even when active source is unknown" changes that.
 - **Mute.**
   - A TV that loses its HDMI connection (for example when its power is cut) reads as "unknown",
     so Kodi isn't muted then.

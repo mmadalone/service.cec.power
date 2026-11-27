@@ -100,6 +100,13 @@
                     </dependencies>
                 </setting>
             </group>
+            <group id="9" label="30090">
+                <setting id="startup_switch_if_on" type="boolean" label="30091">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+            </group>
             <group id="5" label="30050">
                 <setting id="pause_on_input_switch" type="boolean" label="30051">
                     <level>0</level>

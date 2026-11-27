@@ -71,6 +71,14 @@ msgctxt "#30022"
 msgid "Also switch HDMI input to Kodi (Active Source)"
 msgstr ""
 
+msgctxt "#30090"
+msgid "When Kodi starts"
+msgstr ""
+
+msgctxt "#30091"
+msgid "Switch the TV to Kodi if it is on"
+msgstr ""
+
 #. group: Pause on source switch
 msgctxt "#30050"
 msgid "Pause on TV source switch"

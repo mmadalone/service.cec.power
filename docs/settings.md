@@ -61,6 +61,32 @@ These checks apply whatever the settings say:
   - A plain key press with the TV off therefore wakes the TV a second or two later than
     otherwise.
 
+## When Kodi starts
+
+| Setting | Default | What it does |
+|---|---|---|
+| Switch the TV to Kodi if it is on | On | Shortly after Kodi starts, if the TV is on and the add-on doesn't know which input it shows, the TV is sent `<Active Source>` so it switches to Kodi, and the add-on then counts Kodi's input as the one shown. The add-on never sends the wake command (`<Image View On>`) here, so a TV that is off is left off. |
+
+- **Only when Kodi itself starts.** It runs once per Kodi start (after a boot or a Kodi
+  restart). It doesn't run when the add-on is installed, enabled, updated or reinstalled in a
+  Kodi that has been running for more than a minute, nor when version 0.9.2 or later is updated
+  or reinstalled in a running Kodi.
+- **It needs a fresh "on".** It decides on its own power checks, about 10, 20 and 30 seconds
+  after the add-on started (a few seconds after Kodi). The switch needs a check that finds the
+  TV on in that moment; an earlier reading doesn't count. This keeps it clear of a TV that is
+  still going to standby after Kodi stopped, or still booting.
+- **It ends without switching:**
+  - when the input is already known: announced by the TV or another device, or shown by a key
+    on the TV remote;
+  - when one of its checks finds the TV off;
+  - when gaming mode is on, the setting is switched off, or another CEC stack holds the device;
+  - when Kodi is quitting or the add-on is stopping;
+  - after the 30-second check, if none of its checks found the TV on or off.
+
+  All but the "TV off" case can also end it before the first check.
+- **Why:** after a Kodi start the add-on doesn't know which input the TV shows until something
+  tells it. By default it skips the screensaver standby until it knows Kodi is on screen.
+
 ## Pause on TV source switch
 
 | Setting | Default | What it does |
@@ -214,7 +240,7 @@ sound goes: the setting is on by default in every setup.
 
 | Setting | Default | What it does |
 |---|---|---|
-| Gaming mode: no TV standby, no pause or stop on input switch or TV-off, no tune-in (toggle with RunScript or kodi-send) | Off | While on: no TV standby, no pause for an input switch, no pause or stop when the TV goes off, and no tuning in again. Everything else keeps working: the TV remote, waking the TV when the screensaver closes, switching the TV to Kodi when you resume, mute while the TV is off, and speaker wake. |
+| Gaming mode: no TV standby, no pause or stop on input switch or TV-off, no tune-in (toggle with RunScript or kodi-send) | Off | While on: no TV standby, no pause for an input switch, no pause or stop when the TV goes off, no tuning in again, and no start-up switch. Everything else keeps working: the TV remote, waking the TV when the screensaver closes, switching the TV to Kodi when you resume, mute while the TV is off, and speaker wake. |
 
 `RunScript(service.cec.power,gaming=on|off|toggle)` switches gaming mode and also changes this
 setting. While gaming mode is on, the Home window property `service.cec.power.gaming` is `1`.

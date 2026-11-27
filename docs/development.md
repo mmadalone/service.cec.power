@@ -43,7 +43,7 @@ Run it from the repository root, with a memory cap and a time limit:
 ```
 
 `conftest.py` also caps its own address space at 3 GiB, so a runaway test can't take a small
-machine down. At version 0.9.1 the suite has 303 tests; it was last run with Python 3.13.5 and
+machine down. At version 0.9.2 the suite has 337 tests; it was last run with Python 3.13.5 and
 pytest 9.0.3.
 
 | File | Covers |
@@ -53,6 +53,7 @@ pytest 9.0.3.
 | `test_probe_inprocess.py` | The in-process power check: the exact kernel message, error handling, and agreement with the `cec-ctl` reading for every status combination. |
 | `test_active_source_probe.py` | The active-source question before standby: the flag order, answers from other devices and from the TV, and the fake `cec-ctl`'s model of how the kernel routes an answer. |
 | `test_follower_claim.py` | Taking the CEC device: the 5-second retry when it's busy, the shared-mode fallback, and stopping during the retry. |
+| `test_startup_switch.py` | The start-up switch: only after a real Kodi start, only on a fresh "on" at least 10 s after start, `<Active Source>` only, and every way it ends. |
 | `test_probe.py` | Reading `cec-ctl`'s power-status printout (the fallback check). |
 | `test_mute.py` | Mute while the TV is off: who mutes, who unmutes, whose choice wins. |
 | `test_startup_shutdown.py` | The restart marker, Kodi 21's startup mute bug, giving the mute back when the add-on stops. |

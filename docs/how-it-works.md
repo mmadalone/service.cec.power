@@ -205,6 +205,7 @@ The watchdog decides on every pass:
 | "Mute Kodi while the TV is off" is on, the TV isn't believed off, and something audible plays that the mute would silence | every second (500 ms first wait) |
 | "Mute Kodi while the TV is off" is on, or there is something the TV-off choice would still act on: a video playing while the input on screen isn't Kodi's, or a paused video with a Stop choice | TV unknown: every second · on: every 10 s · off: every 30 s (1000 ms waits) |
 | After an "off" verdict | two extra checks, 3 and 10 seconds later |
+| The start-up switch is waiting (see below) | one check each about 10, 20 and 30 seconds after the add-on started, whatever the rows above say |
 | None of the above | no regular checks |
 
 **Extra checks on request:**
@@ -250,6 +251,44 @@ the latest value decides (`_pause_eval`):
 | "off" | First TV-off step: pause (`_tv_off_stage1`). |
 | another address | Input-switch pause (`_maybe_pause`). |
 | unknown | Nothing. |
+
+## The start-up switch
+
+When the add-on starts, it sets the Home window property `service.cec.power.started`. The
+property lasts as long as Kodi runs. It is not a Kodi start if either holds:
+- the property is already set: the add-on was updated or reinstalled in a running Kodi;
+- Kodi's own process has been running for more than 60 seconds (`_KODI_START_MAX_AGE_S`, read
+  from Linux's `/proc`): for example the add-on was installed, enabled, or updated from a
+  version older than 0.9.2 in a running Kodi.
+
+In that case nothing happens; with "Switch the TV to Kodi if it is on" on, the add-on logs
+`start-up switch: not a Kodi start (add-on restarted) -> skipped`. Otherwise, with the setting
+on, the watchdog takes over:
+
+1. **On every pass** (about once a second) it ends the switch, with a log line, when:
+   - the input is known (`start-up switch: not needed, the TV shows X`);
+   - gaming mode is on, the setting is off, or another CEC stack holds the device
+     (`start-up switch: skipped (…)`);
+   - Kodi is quitting or the add-on is stopping (no log line).
+
+   A reading of the TV as off doesn't end it here: a TV still booting at Kodi start answers no
+   power question for a few seconds, and one still going to standby could answer "on".
+2. **It checks** about 10, 20 and 30 seconds after the add-on started
+   (`_STARTUP_SWITCH_SETTLE_S`, `_STARTUP_SWITCH_STEP_S`). It makes its own power check then,
+   even if nothing else would check the TV.
+3. **Right after each check** (`_finish_startup_check`) it reads the input and power again and
+   applies the rules of step 1, plus:
+   - **the check answered "on", and the input is still unknown:** it sends `<Active Source>`
+     (logged as `start-up switch: TV is on, input unknown -> switching it to Kodi (active
+     source)`) and records Kodi's input as shown. Only an "on" from this check counts, not a
+     stored state. It never sends `<Image View On>`, the wake command. While the bus reader is
+     restarting, it waits for the next check instead, so the TV's reaction isn't missed; at
+     the 30-second check it gives up instead;
+   - **the TV is off:** `start-up switch: TV is off -> leaving it off`;
+   - **after the 30-second check, with neither:** `start-up switch: no fresh "on" answer in
+     30 s -> giving up`.
+4. **Once per Kodi start:** after any of these outcomes it doesn't run again, whatever the TV
+   does later.
 
 ## The TV-off actions
 
@@ -465,8 +504,8 @@ The checks read the property. When the settings are read, at start and after eve
 property is set from the setting. `RunScript(service.cec.power,gaming=…)` sets the property, and
 then the setting.
 
-**What it blocks:** the standby decision, the input-switch pause, both TV-off steps, and the
-tune-in.
+**What it blocks:** the standby decision, the input-switch pause, both TV-off steps, the
+tune-in, and the start-up switch (which it ends for that Kodi start).
 
 **What it doesn't block:**
 - the wake when the screensaver closes;

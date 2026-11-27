@@ -52,6 +52,7 @@ DEFAULT_SETTINGS = {
     "tv_off_livetv": 3,      # stop + tune in again
     "mute_on_tv_off": True,
     "mute_keep_music": True,
+    "startup_switch_if_on": True,
     "remote_enabled": True,
     "remote_info": True,
     "remote_guide": True,
@@ -682,6 +683,9 @@ class Env:
         self.svc._cec_open = self.kernel.open
         self.svc._cec_ioctl = self.kernel.ioctl
         self.svc._cec_close = self.kernel.close
+        # Kodi's process age (/proc): a Kodi that just started, unless a test says otherwise.
+        self.kodi_age = 5.0
+        self.svc._kodi_process_age = lambda: self.kodi_age
         self.monkeypatch = monkeypatch
         self.mon = None
         self.player = None
@@ -701,7 +705,10 @@ class Env:
 
     def start(self, follower=True, **settings):
         """Create the monitor without its threads; by default the follower counts as running
-        (exclusive) with the adapter configured, and the TV's power is still unknown."""
+        (exclusive) with the adapter configured, and the TV's power is still unknown.
+        The start-up switch is off unless a test asks for it (it would add a transmit and a
+        known input to every other test)."""
+        settings.setdefault("startup_switch_if_on", False)
         self.kodi.settings.update(settings)
         cls = self.svc.CECMonitor
         self.monkeypatch.setattr(cls, "_start_follower", lambda self_: None)
