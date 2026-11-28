@@ -1,6 +1,7 @@
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import select
@@ -174,6 +175,18 @@ _STARTED_PROPERTY = _ADDON_ID + ".started"
 # its services within seconds, but a start has been seen to wait 44 s for the system's disk
 # service first, so the margin is wide.
 _KODI_START_MAX_AGE_S = 180
+# Hand-over between two copies of the add-on in one Kodi run (an update, a reinstall, or turning
+# it off and on): the stopping copy leaves what it knows about the TV in this Home window property
+# (it dies with Kodi), and the next copy uses it only if nobody listened to the bus for at most
+# _HANDOVER_MAX_GAP_S in total (measured gaps: 0.3-0.6 s). An input change in that time is
+# missed, so the limit stays short.
+_HANDOVER_PROPERTY = _ADDON_ID + ".handover"
+_HANDOVER_VERSION = 1
+_HANDOVER_MAX_GAP_S = 5.0
+_PA_RE = re.compile(r"^[0-9a-f]\.[0-9a-f]\.[0-9a-f]\.[0-9a-f]$")
+# Set once Kodi 21's restored-mute flag has been dealt with in this Kodi run (see
+# _startup_mute_check), so a later copy of the add-on doesn't toggle the mute for it again.
+_MUTE_CHECKED_PROPERTY = _ADDON_ID + ".mute_checked"
 
 
 def _kodi_process_age():
@@ -386,6 +399,34 @@ def _setting_choice(addon, setting_id, default, count):
     return value if 0 <= value < count else default
 
 
+def _parse_handover(raw):
+    """The previous copy's hand-over (see _HANDOVER_PROPERTY) as a dict, or None if it isn't
+    one this version understands."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("v") != _HANDOVER_VERSION:
+        return None
+
+    def number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) \
+            and math.isfinite(value)
+
+    until, unheard = data.get("until"), data.get("unheard", 0.0)
+    pa, due = data.get("pa"), data.get("standby_due")
+    if not number(until) or not number(unheard) or unheard < 0:
+        return None
+    if pa is not None and not (isinstance(pa, str) and _PA_RE.match(pa)):
+        return None
+    if due is not None and not number(due):
+        return None
+    if pa is None and due is None:
+        return None
+    return {"until": float(until), "unheard": float(unheard), "pa": pa,
+            "standby_due": None if due is None else float(due)}
+
+
 def _join(thread, deadline):
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -403,6 +444,7 @@ class CECMonitor(xbmc.Monitor):
         # Delayed-standby worker (abort-aware, cancellable; replaces threading.Timer).
         self._standby_thread = None
         self._standby_cancel = threading.Event()
+        self._standby_due = None  # monotonic deadline of a countdown still waiting (under _lock)
 
         # Active-source tracking. _displayed_pa = best estimate of the HDMI input
         # currently shown on the TV, taken from the most recent of (a) real CEC bus
@@ -415,6 +457,10 @@ class CECMonitor(xbmc.Monitor):
         # itself: an <Active Source> answering a question asked before that is stale.
         self._question_at = None
         self._claim_at = None
+        # How long nobody listened to the bus since the input on screen was last heard or set:
+        # above 0 only for an input handed over by the previous copy of the add-on, until the
+        # bus or a remote key confirms or changes it (see _adopt_handover; under _bus_lock).
+        self._input_unheard = 0.0
 
         self._screensaver_activated_at = None
 
@@ -426,6 +472,11 @@ class CECMonitor(xbmc.Monitor):
         self._cec_fd = None
         self._follower_thread = None
         self._follower_stop = threading.Event()
+        # Last moment an exclusive follower found nothing left to read: the hand-over's "until"
+        # (follower thread only; shutdown reads it after joining that thread).
+        self._quiet_at = None
+        self._handover_checked = False  # follower thread: the hand-over is read once
+        self._handover_due = None       # follower thread: a countdown handed over
 
         # Pause-on-input-switch state.
         self._pause_lock = threading.Lock()
@@ -472,6 +523,7 @@ class CECMonitor(xbmc.Monitor):
         self._probe_einval = 0          # EINVALs in a row (a reconfigure race, or a bug)
         self._probe_open_errno = None   # last open error (logged once per change)
         self._off_prev_pa = None        # the input an acting "off" verdict replaced (undo)
+        self._off_prev_unheard = 0.0    # ... and its _input_unheard
         self._unknown_streak = 0
         self._music_seen_at = None
         self._last_mute_desired = None
@@ -512,6 +564,11 @@ class CECMonitor(xbmc.Monitor):
         self._mute_startup_pending = self._marker_state is not None
 
         self._home_window = xbmcgui.Window(_HOME_WINDOW_ID)
+        # Kodi 21's restored-mute flag (see _startup_mute_check) is dealt with once per Kodi run:
+        # by the first copy whose start check ran, or at once when there is no marker to check.
+        self._mute_fix_done = bool(self._home_window.getProperty(_MUTE_CHECKED_PROPERTY))
+        if not self._mute_startup_pending:
+            self._home_window.setProperty(_MUTE_CHECKED_PROPERTY, "1")
         self._read_settings()
         # Start-up switch: armed once per Kodi run, before the threads start; only the
         # watchdog reads and clears it afterwards.
@@ -651,7 +708,7 @@ class CECMonitor(xbmc.Monitor):
         self._kick_watch()  # the mute settings may have changed
 
     # ------------------------------------------------------- active-source tracking
-    def _update_displayed(self, pa_str, source, from_bus):
+    def _update_displayed(self, pa_str, source, from_bus, unheard=0.0):
         """Record the input the TV is currently showing.
 
         from_bus=True  -> a real CEC broadcast we received.
@@ -663,11 +720,14 @@ class CECMonitor(xbmc.Monitor):
         self-claim, so a stale self-claim can never spoof a standby FIRE.
         A bus message repeating the input already recorded is no input change: it refreshes
         the probe's freshness only, not _displayed_at (which the "off" vetoes compare).
+        unheard: the not-listening time the value carries (only an undone wrong "off" puts a
+        handed-over input back with its own).
         """
         with self._bus_lock:
             prev = self._displayed_pa
             now = time.monotonic()
             self._displayed_pa = pa_str
+            self._input_unheard = unheard
             if prev != pa_str or not from_bus:
                 self._displayed_at = now
             if from_bus:
@@ -998,6 +1058,7 @@ class CECMonitor(xbmc.Monitor):
                 self._tv_power = False
                 self._off_confirmed_at = now
                 prev_pa = self._displayed_pa
+                prev_unheard = self._input_unheard
                 act = choice != _TV_OFF_KEEP and not paused and prev_pa != _DISPLAY_OFF
                 if act:
                     self._displayed_pa = _DISPLAY_OFF
@@ -1011,6 +1072,7 @@ class CECMonitor(xbmc.Monitor):
         if prev_power is not False:
             self._off_since = now
         self._off_prev_pa = prev_pa if act else None
+        self._off_prev_unheard = prev_unheard if act else 0.0
         if prev_power is not False:
             self._log("TV power: {0} -> off (no power-status reply)".format(
                 _power_name(prev_power)), force=True)
@@ -1146,12 +1208,15 @@ class CECMonitor(xbmc.Monitor):
         except Exception as exc:
             self._log("adapter configure (cec-ctl --playback) failed: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
-            return
+            return False
         if result.returncode != 0:
             self._log("adapter configure (cec-ctl --playback) failed (exit {0})".format(
                 result.returncode), xbmc.LOGWARNING, force=True)
+            return False
+        return True
 
     def _assert_phys_addr(self, fd):
+        """Log the adapter's physical address; True if it has a valid one."""
         try:
             buf = bytearray(2)
             fcntl.ioctl(fd, CEC_ADAP_G_PHYS_ADDR, buf)
@@ -1161,12 +1226,14 @@ class CECMonitor(xbmc.Monitor):
                     "WARNING: {0} reports physical address f.f.f.f (unconfigured); "
                     "CEC reception will NOT work on this device".format(self.cec_device),
                     xbmc.LOGERROR, force=True)
-            else:
-                self._log("CEC adapter physical address = {0}".format(_format_pa(pa)),
-                          force=True)
+                return False
+            self._log("CEC adapter physical address = {0}".format(_format_pa(pa)),
+                      force=True)
+            return True
         except Exception as exc:
             self._log("could not read physical address: {0}".format(exc),
                       xbmc.LOGWARNING, force=True)
+            return False
 
     @staticmethod
     def _try_exclusive(fd):
@@ -1220,18 +1287,24 @@ class CECMonitor(xbmc.Monitor):
                 mode = self._claim_follower(fd)
                 if mode is None:
                     continue  # stopping during the claim: the finally closes the device
+                configured = True
                 if mode == _CEC_MODE_EXCL:
                     # Reconfiguring clears the logical address, which aborts a probe in
                     # flight: no probes until it is done.
                     self._adapter_ready.clear()
-                    self._configure_adapter()
-                self._assert_phys_addr(fd)
+                    configured = self._configure_adapter()
+                can_hear = self._assert_phys_addr(fd) and configured
+                if not self._handover_checked:
+                    # Before the follower counts as ready, so no power check runs in between.
+                    self._handover_checked = True
+                    self._adopt_handover(mode, can_hear)
                 self._cec_fd = fd
                 self._follower_mode = mode
                 self._adapter_ready.set()
                 self._log("CEC follower started on {0} (mode=0x{1:02x})".format(
                     self.cec_device, mode), force=True)
                 self._request_probe()  # (re)learn the TV's power now
+                self._start_handed_over_countdown()
                 backoff = 1.0
                 self._follower_loop(fd)
             except Exception as exc:
@@ -1255,11 +1328,14 @@ class CECMonitor(xbmc.Monitor):
 
     def _follower_loop(self, fd):
         while not self._follower_stop.is_set() and not self.abortRequested():
+            waited_from = time.monotonic()
             try:
                 ready, _, _ = select.select([fd], [], [], 1.0)
             except (OSError, ValueError):
                 return
             if not ready:
+                if self._follower_mode == _CEC_MODE_EXCL:
+                    self._quiet_at = waited_from  # nothing arrived since then
                 continue
             buf = bytearray(_CEC_MSG_SIZE)
             try:
@@ -1526,6 +1602,7 @@ class CECMonitor(xbmc.Monitor):
         self._cancel_standby_timer()
         self._standby_cancel.clear()
         with self._lock:
+            self._standby_due = time.monotonic() + max(0, delay_secs)
             self._standby_thread = threading.Thread(
                 target=self._standby_worker, args=(delay_secs,), daemon=True)
             self._standby_thread.start()
@@ -1542,6 +1619,7 @@ class CECMonitor(xbmc.Monitor):
             return
         with self._lock:
             self._standby_thread = None
+            self._standby_due = None  # deciding now: never handed over (one standby a session)
         self._delayed_standby()
 
     def _cancel_standby_timer(self):
@@ -1549,6 +1627,7 @@ class CECMonitor(xbmc.Monitor):
         with self._lock:
             thread = self._standby_thread
             self._standby_thread = None
+            self._standby_due = None
         if thread is not None and thread.is_alive() \
                 and thread is not threading.current_thread():
             thread.join(timeout=2)
@@ -1948,6 +2027,7 @@ class CECMonitor(xbmc.Monitor):
         pause (when the input was Kodi's). Later than that, a real off-and-on is plausible
         (the TV boots for 1-6 s) and its own messages decide."""
         prev, self._off_prev_pa = self._off_prev_pa, None
+        unheard, self._off_prev_unheard = self._off_prev_unheard, 0.0
         self._off_since = None
         if prev is None or prev == _DISPLAY_OFF:
             return
@@ -1956,7 +2036,8 @@ class CECMonitor(xbmc.Monitor):
         if still_off:
             self._log("the TV answered right after an \"off\" reading -> it never went off, "
                       "back to {0}".format(prev), force=True)
-            self._update_displayed(prev, "TV still on (wrong off)", from_bus=False)
+            self._update_displayed(prev, "TV still on (wrong off)", from_bus=False,
+                                   unheard=unheard)
 
     def _forget_leftover_off(self):
         """Watchdog: the TV has been on a while but never said which input it shows. Stop
@@ -1977,6 +2058,8 @@ class CECMonitor(xbmc.Monitor):
         input was "off" or unknown, it is Kodi's (a pending resume or tune-in then runs)."""
         with self._bus_lock:
             displayed = self._displayed_pa
+            if displayed == self.phys_addr:
+                self._input_unheard = 0.0  # confirmed by the TV itself
         if displayed is None or displayed == _DISPLAY_OFF:
             self._update_displayed(self.phys_addr, "TV remote key", from_bus=True)
 
@@ -2379,6 +2462,7 @@ class CECMonitor(xbmc.Monitor):
             return False
         held, override = self._marker_state
         self._mute_startup_pending = False
+        self._home_window.setProperty(_MUTE_CHECKED_PROPERTY, "1")
         self._seen_muted = muted
         if muted:
             # Kodi 21 always starts unmuted, so this is an add-on restart without a Kodi
@@ -2414,8 +2498,9 @@ class CECMonitor(xbmc.Monitor):
             return True
         # End audible with a working mute key. If Kodi kept the saved mute inside, the first
         # toggle clears it without an audible change; if not, it mutes and the second toggle
-        # unmutes again.
-        if not self._quitting:
+        # unmutes again. Only after a Kodi start: an earlier copy of the add-on in this Kodi run
+        # already did it, and a toggle now would only flick the sound off and on.
+        if not self._quitting and not self._mute_fix_done:
             xbmc.executebuiltin("Mute", True)
             if self._muted():
                 xbmc.executebuiltin("Mute", True)
@@ -2430,8 +2515,13 @@ class CECMonitor(xbmc.Monitor):
                       force=True)
         else:
             self._delete_marker()
-            self._log("startup: cleared {0} from the last session (Kodi 21 restart fix)".format(
-                "the mute this add-on left" if held else "a mute Kodi saved"), force=True)
+            if self._mute_fix_done:
+                self._log("startup: add-on restarted while Kodi runs -> nothing to clear",
+                          force=True)
+            else:
+                self._log("startup: cleared {0} from the last session (Kodi 21 restart fix)"
+                          .format("the mute this add-on left" if held
+                                  else "any mute Kodi saved"), force=True)
         return True
 
     def _release_mute_on_stop(self):
@@ -2512,6 +2602,103 @@ class CECMonitor(xbmc.Monitor):
             return
         self._marker_state = None
 
+    # ------------------------------------------------------- hand-over between copies
+    def _adopt_handover(self, mode, can_hear=True):
+        """First follower start (follower thread): take over what the previous copy of this
+        add-on knew (see _HANDOVER_PROPERTY), read once and cleared whether used or not. The
+        input is adopted silently, like _forget_leftover_off: the previous copy already acted on
+        it, so no pause, resume or TV-off step follows. It doesn't count as a bus observation
+        (_bus_pa_at) nor as the add-on's own switch (_claim_at)."""
+        raw = self._home_window.getProperty(_HANDOVER_PROPERTY)
+        if not raw:
+            return
+        self._home_window.clearProperty(_HANDOVER_PROPERTY)
+        data = _parse_handover(raw)
+        if data is None:
+            self._log("hand-over from the previous copy of this add-on ignored: unreadable",
+                      xbmc.LOGDEBUG)
+            return
+        pa, due = data["pa"], data["standby_due"]
+        what = " and ".join(part for part in (
+            "input {0}".format(pa) if pa else None,
+            "screensaver countdown" if due is not None else None) if part)
+        now = time.monotonic()
+        total = data["unheard"] + (now - data["until"])
+        if mode != _CEC_MODE_EXCL:
+            self._log("{0} from the previous copy of this add-on not used: another CEC stack "
+                      "holds the device".format(what), force=True)
+            return
+        if not can_hear:
+            self._log("{0} from the previous copy of this add-on not used: the CEC adapter "
+                      "isn't set up (see the lines above)".format(what), force=True)
+            return
+        if not 0 <= total <= _HANDOVER_MAX_GAP_S:
+            self._log("{0} from the previous copy of this add-on not used: nothing listened "
+                      "for {1:.1f} s (limit {2:.0f} s)".format(what, total, _HANDOVER_MAX_GAP_S),
+                      force=True)
+            return
+        if pa is not None:
+            with self._bus_lock:
+                adopt = self._displayed_pa is None
+                if adopt:
+                    self._displayed_pa = pa
+                    self._displayed_at = now
+                    self._input_unheard = total
+            if adopt:
+                with self._pause_lock:
+                    if self._acted_pa is None:
+                        self._acted_pa = pa
+                self._log("input handed over by the previous copy of this add-on: {0} "
+                          "(nothing listened for {1:.1f} s)".format(pa, total), force=True)
+            else:
+                self._log("input handed over by the previous copy of this add-on: not needed, "
+                          "already known", xbmc.LOGDEBUG)
+        self._handover_due = due
+
+    def _start_handed_over_countdown(self):
+        """First follower start, once the follower is ready: continue the previous copy's
+        screensaver countdown with the time it had left."""
+        due, self._handover_due = self._handover_due, None
+        if due is None or self._stopping or not self.standby_enabled:
+            return
+        if not xbmc.getCondVisibility("System.ScreenSaverActive"):
+            self._log("screensaver countdown handed over, but the screensaver has closed",
+                      xbmc.LOGDEBUG)
+            return
+        delay = max(0.0, due - time.monotonic())
+        self._schedule_standby(delay)
+        self._log("screensaver countdown handed over: TV standby in {0:.0f} s".format(delay),
+                  force=True)
+        self._start_probe_loop()
+        if not xbmc.getCondVisibility("System.ScreenSaverActive"):
+            self._cancel_standby_timer()  # closed meanwhile; Kodi's callback may have come first
+
+    def _write_handover(self, follower, standby_due):
+        """shutdown(), after the joins: leave what this copy knows about the TV for the next
+        copy in this Kodi run. Only once the follower has really stopped, and not when Kodi
+        quits (the property would die with it anyway)."""
+        if self._quitting or self._quiet_at is None:
+            return
+        if follower is not None and follower.is_alive():
+            return
+        with self._bus_lock:
+            pa, unheard = self._displayed_pa, self._input_unheard
+        if pa is None or pa == _DISPLAY_OFF:
+            pa = None
+        if pa is None and standby_due is None:
+            return
+        self._home_window.setProperty(_HANDOVER_PROPERTY, json.dumps({
+            "v": _HANDOVER_VERSION, "until": self._quiet_at, "unheard": unheard,
+            "pa": pa, "standby_due": standby_due}))
+        parts = []
+        if pa is not None:
+            parts.append("input {0}".format(pa))
+        if standby_due is not None:
+            parts.append("standby countdown {0:.0f} s left".format(
+                max(0.0, standby_due - time.monotonic())))
+        self._log("handed over to the next start of this add-on: " + ", ".join(parts),
+                  force=True)
+
     # ----------------------------------------------------------------------- shutdown
     def shutdown(self):
         """Stop within Kodi's 5 s budget: signal every thread that produces events first,
@@ -2530,9 +2717,16 @@ class CECMonitor(xbmc.Monitor):
             standby, self._standby_thread = self._standby_thread, None
         with self._state_lock:
             probe, self._probe_thread = self._probe_thread, None
-        for thread in (self._power_watch_thread, self._follower_thread, standby, probe):
+        follower = self._follower_thread
+        for thread in (self._power_watch_thread, follower, standby, probe):
             _join(thread, deadline)
         self._power_watch_thread = self._follower_thread = None
+        # A countdown stopped while waiting leaves its deadline for the next copy; one that ran
+        # out just before the stop has cleared it (it decides), so it can't fire twice.
+        with self._lock:
+            standby_due = self._standby_due
+        # Before anything that can wait on Kodi's GUI thread.
+        self._write_handover(follower, standby_due)
         _join(self._wake_thread, deadline)  # the boost restores itself on abort
         self._release_mute_on_stop()
         self._stop_pause_timer()

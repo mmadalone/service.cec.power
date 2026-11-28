@@ -222,7 +222,8 @@ playing" or "Switch TV back to Kodi when playback resumes" is on. Otherwise it i
 ## The input on screen
 
 The add-on keeps one value for the input the TV shows (`_displayed_pa`). It is:
-- **unknown** at start;
+- **unknown** at start, unless the previous copy of the add-on handed it over (see "When the
+  add-on restarts in a running Kodi");
 - **an address** from the latest `<Active Source>`, `<Routing Change>` or `<Set Stream Path>`
   on the bus (except an `<Active Source>` ignored as a late answer), Kodi's own address when the add-on switches the TV to Kodi itself, or the
   previous value when a wrong "off" is undone;
@@ -241,8 +242,9 @@ Two rules fix up a stale value:
   forwards keys to the input it shows, so the value becomes Kodi's address.
 
 **Debounced decisions.** A change of the value starts a debounce timer ("Input-switch
-debounce", 400 ms by default). There are three exceptions: the leftover-"off" reset, the second
-TV-off step's own mark, and any change while the add-on is stopping. When the timer runs out,
+debounce", 400 ms by default). There are four exceptions: the leftover-"off" reset, the second
+TV-off step's own mark, an input taken over from the previous copy of the add-on, and any change
+while the add-on is stopping. When the timer runs out,
 the latest value decides (`_pause_eval`):
 
 | New value | Action |
@@ -290,6 +292,67 @@ on, the watchdog takes over:
      30 s -> giving up`.
 4. **Once per Kodi start:** after any of these outcomes it doesn't run again, whatever the TV
    does later.
+
+## When the add-on restarts in a running Kodi
+
+An update, a reinstall, or turning the add-on off and on stops the running copy and starts a new
+one while Kodi keeps running. Kodi stops the old copy first, giving it up to 5 seconds, then starts
+the new one. The gap between the two was under a second in tests.
+
+**The hand-over.** The old copy leaves what it knows in the Home window property
+`service.cec.power.handover`, which lasts as long as Kodi runs (`_write_handover`, in
+`shutdown()`):
+- the input on screen, if it is an address (not unknown or "off");
+- the deadline of a screensaver countdown that is still waiting, read once the countdown has
+  stopped (one that ran out just before the stop runs its standby decision instead, so it can't
+  run twice);
+- the last moment its CEC follower knew it had read everything on the bus: the start of its last
+  wait for a message that ended with nothing to read.
+
+It writes nothing when Kodi quits, when its follower didn't stop within the stop budget, when it
+never held the device as sole follower, or when it has neither an input nor a waiting countdown.
+Log: `handed over to the next start of this add-on: input X, standby countdown N s left`.
+
+**Taking it over.** The new copy reads the property once and clears it, when its follower first
+starts and before the follower counts as ready, so no power check runs in between
+(`_adopt_handover`). It uses it only if, in all, nobody listened to the bus for 5 seconds at most
+(`_HANDOVER_MAX_GAP_S`): the time since the old copy last read everything, plus any such time
+the input already carried from an earlier hand-over. Quick restarts add up. Any input message on
+the bus (`<Active Source>`, `<Routing Change>`, `<Set Stream Path>`), the add-on's own switch to
+Kodi, or a TV-remote key while Kodi's input, unknown or "off" is recorded resets that time. It
+isn't used either when another CEC stack holds the device, or when the new copy can't hear the
+bus: the adapter setup (`cec-ctl --playback`) failed, or the device has no physical address. Then
+it logs `… from the previous copy of this add-on not used: …`, the input stays unknown, and a
+countdown is dropped: no standby until the screensaver starts again.
+- **The input** is taken only if the new copy hasn't learned one yet, and quietly: no debounce,
+  and no pause, resume or TV-off step follows, since the old copy already acted on it. It counts
+  neither as a bus observation nor as the add-on's own switch. Log: `input handed over by the
+  previous copy of this add-on: X (nothing listened for N.N s)`.
+- **The countdown** continues with the time it had left once the follower is ready, if the
+  screensaver still runs and standby is on: `screensaver countdown handed over: TV standby in N
+  s`. A countdown that already ran out, was cancelled, or had no delay isn't handed over, so a
+  screensaver session still gets at most one standby decision.
+- With verbose logging it also notes a hand-over it couldn't read, an input it already knew,
+  and a countdown whose screensaver had closed.
+
+**Why 5 seconds.** An input change while nobody listens is missed, and the new copy keeps the
+old input until the next input message; the limit keeps that blind window short. A restart's own
+gap, as measured, is the time between the two copies (under a second) plus up to 1 second from
+the follower's last wait.
+
+**The mute at an add-on restart.**
+- **Kodi 21's restored mute.** The workaround (see "Mute while the TV is off") toggles the mute
+  once or twice, which only makes sense right after Kodi starts. The Home window property
+  `service.cec.power.mute_checked` records that it ran, or that there was no marker to check. A
+  later copy skips the toggles; where it would log `cleared …`, it logs `startup: add-on
+  restarted while Kodi runs -> nothing to clear`.
+- **A mute the add-on holds** (TV off) is given back by the old copy when it stops, as before.
+  The new copy mutes again a few seconds later (`startup: TV off -> Kodi muted`). Your unmute
+  while the TV is off is kept.
+
+**Not carried over:** a live channel stopped while the TV was off, and a pause to resume. The
+first update from 0.9.2 or older hands nothing over, because the old copy doesn't write it, and
+still toggles the mute once. The start-up switch doesn't run at an add-on restart.
 
 ## The TV-off actions
 
@@ -467,7 +530,8 @@ If the marker exists at the next start, the add-on waits at least 3 seconds and 
 state is known (at most 30 seconds). Then it uses the marker to tell its own saved mute from the
 user's. It also works around a Kodi 21 bug: Kodi restores a saved mute only into an internal
 flag, so it starts audible but "muted" inside, and its next mute toggle only clears that flag.
-The full rules are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0.
+This workaround runs once per Kodi run (see "When the add-on restarts in a running Kodi"). The
+full rules are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0.
 
 ## TV remote and speaker wake
 

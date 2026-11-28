@@ -93,6 +93,7 @@ def test_override_survives_a_kodi_restart_while_the_tv_stays_off(env):
     assert env.marker() == "released\noverride\n"
     mon.onNotification("xbmc", "System.OnQuit", "{}")
     mon.shutdown()                        # Kodi saved "unmuted" (your choice) and restarts
+    env.kodi.restart()
     mon2 = env.start()
     env.run(6)
     assert mon2._tv_power is False
@@ -335,7 +336,7 @@ def test_startup_log_names_whose_mute_it_was(env):
     env.kodi.restart_with_saved_mute()
     env.start()
     env.run(5)
-    assert "cleared a mute Kodi saved from the last session" in env.log_text()
+    assert "cleared any mute Kodi saved from the last session" in env.log_text()
 
 
 def test_without_disable_screensaver_for_audio_music_does_not_keep_the_tv_off(env):

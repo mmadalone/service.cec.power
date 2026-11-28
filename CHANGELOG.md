@@ -7,6 +7,75 @@ peripheral must be **disabled** (Settings → System → Input → Peripherals; 
 Since 0.7.0 the add-on itself passes the TV remote's keys to Kodi (the UC Remote 3 uses
 JSON-RPC, unaffected).
 
+## Status: v0.9.3 — keep what the add-on knows across an add-on restart (2026-11-28)
+
+Offline harness in `tests/`: 388 checks (48 new); 24 planted bugs, each caught. A Fable review
+of the plan found six problems, fixed before the code was written, and a Fable review of the code
+found four more, fixed with tests (both listed below). On-device verification pending.
+
+- **Why:** an add-on restart in a running Kodi (an update, a reinstall, off and on) started a
+  copy that didn't know the TV's input. On 2026-11-28 a restart at 14:45 was followed by a
+  screensaver at 14:54 whose standby would have been skipped (`SUPPRESS_UNKNOWN`): the tested TV
+  never answers `<Request Active Source>`, and 0.9.2's start-up switch skips add-on restarts.
+- **Hand-over** (Home window property `service.cec.power.handover`, JSON
+  `{"v":1, "until", "unheard", "pa", "standby_due"}`):
+  - The stopping copy (`_write_handover`, in `shutdown()` after the joins, before anything that
+    can wait on Kodi's GUI thread) writes the input (an address only), the deadline of a
+    countdown still waiting (`_standby_due`, set in `_schedule_standby`, cleared on cancel and
+    when the worker starts deciding, read after the joins), and `_quiet_at`. It doesn't write
+    at a Kodi quit, with the follower still running, or without a `_quiet_at`.
+  - `_quiet_at` is the start of an exclusive follower's last `select()` that ended with nothing
+    to read: messages left unread at close fall after it, and a failed reopen can't move it.
+  - The new copy (`_adopt_handover`, at the first follower start, before `_follower_mode` and
+    `_adapter_ready` are set, so no power check runs in between) reads and clears it once. It
+    uses it only if `unheard + (now - until) <= _HANDOVER_MAX_GAP_S` (5 s), the follower is
+    exclusive, and it can hear the bus (`_configure_adapter` succeeded and `_assert_phys_addr`
+    found a valid address; both now return that).
+  - **The input** is adopted only if still unknown, and silently (`_acted_pa` set too, as in
+    `_forget_leftover_off`). It touches neither `_bus_pa_at` nor `_claim_at`.
+  - **Not-listening time adds up** over quick restarts: `_input_unheard` belongs to the input
+    value. Any `_update_displayed`, or a TV-remote key while Kodi's input is shown, resets it;
+    an undone wrong "off" puts it back with the input (`_off_prev_unheard`).
+  - **The countdown** continues with the time left (`_start_handed_over_countdown`, once the
+    adapter is ready, so its active-source questions don't overlap the adapter setup).
+- **Mute fix once per Kodi run:** the `Mute` toggles (one or two) of the Kodi 21 restored-mute
+  workaround run only if the Home property `service.cec.power.mute_checked` isn't set yet. It's
+  set when `_startup_mute_check` runs, or at start without a marker. Where an add-on restart
+  would log `cleared …`, it logs `startup: add-on restarted while Kodi runs -> nothing to
+  clear`. The three outcomes after the toggles are unchanged, so your unmute while the TV is
+  off survives. A mute the add-on holds is still given back by the stopping copy and set again
+  by the new one a few seconds later (unchanged, not handed over). At a Kodi start
+  the line now reads `cleared any mute Kodi saved from the last session`: the add-on can't tell
+  whether there was one.
+- **From the plan review (Fable):**
+  1. A planned "countdown when the screensaver already runs" could have fired a second standby
+     in one screensaver session. It was replaced by handing over only a countdown still
+     waiting.
+  2. The countdown first started before the CEC device was ready.
+  3. The mute skip first deleted the "you unmuted while the TV is off" state.
+  4. The skip was first keyed on `.started`, which is set before the mute check runs.
+  5. The 5 s limit was first counted per restart, not in all.
+  6. A false "listened until" time was possible after a failed reopen.
+- **From the code review (Fable):**
+  1. `shutdown()` read the countdown deadline before signalling the worker, so a countdown that
+     ran out in that moment fired and was handed over too. It's now read after the joins.
+  2. The add-on's own undo of a wrong "off" reset the not-listening time, so two quick restarts
+     around it could exceed 5 s. That's what `_input_unheard` with `_off_prev_unheard` fixes.
+  3. A new copy whose adapter setup failed, or with no physical address, adopted an input it
+     couldn't hear change. It isn't used then.
+  4. `_quiet_at` was taken after `select()` returned. It's now the start of the wait, a strict
+     bound that costs up to 1 s of the 5 s.
+- **Harness:** `Env.restart_addon()`; the fake Kodi's `restart()` clears the Home properties
+  (a new process), as `restart_with_saved_mute()` now does too; the fake Window gained
+  `clearProperty`; the countdown stand-in records `_standby_due`.
+- **Behaviour changes:**
+  - After an add-on restart, a screensaver standby can now fire (0.9.2 skipped it as
+    `SUPPRESS_UNKNOWN`) when the old copy knew Kodi was on screen.
+  - A countdown running at the restart goes on; if the hand-over can't be used, it is dropped,
+    as before.
+  - No Kodi 21 mute-fix toggle at an add-on restart.
+  - Kodi starts are unchanged. No settings change.
+
 ## Status: v0.9.2 — switch the TV to Kodi at start, if it is on (2026-11-28)
 
 Offline harness in `tests/`: 340 checks (37 new); 24 planted bugs, each caught (plus one that only
@@ -485,6 +554,8 @@ Working & confirmed live:
 - Start-up switch (0.9.2): `_STARTUP_SWITCH_SETTLE_S` (10 s before the first check),
   `_STARTUP_SWITCH_STEP_S` (10 s between the three checks; the last at 30 s),
   `_KODI_START_MAX_AGE_S` (180 s: an older Kodi process means the add-on, not Kodi, started).
+- Add-on restart hand-over (0.9.3): `_HANDOVER_MAX_GAP_S` (5 s in all without anyone listening
+  to the bus; measured gaps 0.3-0.6 s).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -522,6 +593,8 @@ Working & confirmed live:
   message), so its answer reaches the add-on; a busy CEC device is retried for 5 s before the shared-mode fallback.
 - **0.9.2** — at a real Kodi start, a TV that is on is switched to Kodi (`<Active Source>`, never a
   wake) so the input is known for the first standby.
+- **0.9.3** — an add-on restart in a running Kodi hands the input and a waiting standby countdown
+  to the new copy (5 s limit); Kodi 21's mute workaround runs once per Kodi run.
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 

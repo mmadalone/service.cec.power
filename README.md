@@ -10,7 +10,7 @@ built-in CEC support:
 - It can also mute Kodi while the TV is off (on by default). That is meant for setups where
   Kodi's sound goes to separate speakers rather than through the TV.
 
-Version 0.9.2 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
+Version 0.9.3 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
 
 > **Tested on one setup only:**
 > - Raspberry Pi 5 with Raspberry Pi OS (Debian 13 "trixie")
@@ -206,6 +206,12 @@ The Philips TV's CEC quirks that shaped this design are listed in [CHANGELOG.md]
   finds it on. The tested TV announces its input when it is turned on. Until one of these
   happens, the screensaver standby is skipped. The setting "Send standby
   even when active source is unknown" changes that.
+- **Add-on restarts.** An update, a reinstall, or turning the add-on off and on while Kodi keeps
+  running starts a new copy of the add-on. It takes over the input the old copy knew, and a
+  standby countdown already running, unless nobody listened to the TV for more than 5 seconds
+  in all, or another CEC stack holds the device. Otherwise the input is unknown again and a
+  running countdown is dropped; the start-up switch doesn't run either. The first update from
+  0.9.2 or older hands nothing over.
 - **Mute.**
   - A TV that loses its HDMI connection (for example when its power is cut) reads as "unknown",
     so Kodi isn't muted then.

@@ -253,9 +253,14 @@ class FakeKodi:
         """The user presses mute (remote, UC Remote, Home Assistant)."""
         self._toggle_mute()
 
+    def restart(self):
+        """Kodi itself restarts: a new process, so the Home window properties are gone."""
+        self.window_props.clear()
+
     def restart_with_saved_mute(self):
         """Kodi 21.3 restart after guisettings saved <mute>true</mute>: Initialize() sets the
         audio engine from IsMuted() (false), the internal flag stays true (PR #21938)."""
+        self.restart()
         self.m_muted = True
         self.ae_muted = False
 
@@ -620,6 +625,9 @@ def make_modules(kodi, clock):
         def setProperty(self, key, value):  # noqa: N802
             kodi.window_props[key] = value
 
+        def clearProperty(self, key):  # noqa: N802
+            kodi.window_props.pop(key, None)
+
     class Dialog:
         def notification(self, *args, **kwargs):
             kodi.dialogs.append(args)
@@ -718,8 +726,13 @@ class Env:
         # Tests call _evaluate_and_fire_standby / _periodic_probe_loop themselves.
         self.standby_schedules = []
         self.real_start_probe_loop = cls._start_probe_loop
-        self.monkeypatch.setattr(cls, "_schedule_standby",
-                                 lambda self_, delay: self.standby_schedules.append(delay))
+        def record_standby(self_, delay):
+            self.standby_schedules.append(delay)
+            self_._standby_cancel.clear()
+            with self_._lock:
+                self_._standby_due = self.clock.monotonic() + max(0, delay)
+
+        self.monkeypatch.setattr(cls, "_schedule_standby", record_standby)
         self.monkeypatch.setattr(cls, "_start_probe_loop", lambda self_: None)
         mon = cls()
         mon._bus_lock = OwnedLock()
@@ -747,6 +760,23 @@ class Env:
 
         self.kodi.call_guard = guard
         return mon
+
+    def restart_addon(self, mon, gap=0.5, listened=True, **settings):
+        """The add-on restarts while Kodi runs on (an update, a reinstall, off and on): the old
+        copy stops (listened=True: its exclusive follower had just found nothing left to read),
+        `gap` seconds pass with nobody listening, then the new copy starts and its follower
+        runs the hand-over steps as _follower_supervisor does."""
+        if listened:
+            mon._quiet_at = self.clock.monotonic()
+        mon.shutdown()
+        self.clock.advance(gap)
+        schedules = self.standby_schedules
+        mon2 = self.start(**settings)
+        self.standby_schedules = schedules  # one record across the restart
+        mon2._handover_checked = True
+        mon2._adopt_handover(mon2._follower_mode)
+        mon2._start_handed_over_countdown()
+        return mon2
 
     # --- driving it
     def deliver(self):

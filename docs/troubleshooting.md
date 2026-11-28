@@ -74,7 +74,7 @@ Look for these lines after the screensaver started:
 |---|---|---|
 | no `screensaver activated` line | Kodi's screensaver didn't start. | Check Kodi's Settings → Interface → Screensaver. |
 | `screensaver activated; TV standby disabled in settings` | "Send TV to standby when screensaver activates" is off. | Turn it on. |
-| `standby decision: SUPPRESS_UNKNOWN …` | The add-on didn't know which input the TV shows. This can happen after Kodi starts, until a device announces the input, a TV-remote key is pressed, or the start-up switch switches the TV to Kodi (see the `start-up switch:` lines). | Press any key on the TV remote, or switch inputs once, so the add-on learns the input. Or turn on "Send standby even when active source is unknown". |
+| `standby decision: SUPPRESS_UNKNOWN …` | The add-on didn't know which input the TV shows. This can happen after Kodi starts, until a device announces the input, a TV-remote key is pressed, or the start-up switch switches the TV to Kodi (see the `start-up switch:` lines). After an add-on restart it also happens when the old copy had no input to hand over, or the hand-over wasn't used (see the `… not used` lines). | Press any key on the TV remote, or switch inputs once, so the add-on learns the input. Or turn on "Send standby even when active source is unknown". |
 | `standby decision: SUPPRESS_OTHER_ACTIVE (displayed source is X, not us Y)` | The add-on had input X recorded, not Kodi's input Y. `X = off` means it had recorded the TV as off. | If the TV really showed Kodi, the "Physical address" setting (Y) doesn't match Kodi's real address. Compare it with the `CEC adapter physical address = …` line at start. |
 | `standby decision: SUPPRESS_GAMING …` | Gaming mode is on. | Turn it off. |
 | `standby decision: SKIP_TV_OFF …` | A check found the TV already off. | Nothing: no standby was needed. |
@@ -180,8 +180,11 @@ videos are never tuned in again.
 If the marker file existed when the add-on started, it logs what it did in lines containing
 `startup:`. The marker file is
 `~/.kodi/userdata/addon_data/service.cec.power/tv_off_muted`. Kodi 21 can start "muted" inside
-while still playing sound; the add-on works around this at start. The details are in
-[CHANGELOG.md](../CHANGELOG.md) under 0.8.0.
+while still playing sound; the add-on works around this at start, once per Kodi run. After an
+add-on restart in a running Kodi it skips that workaround: where it would log `cleared …`, it logs
+`startup: add-on restarted while Kodi runs -> nothing to clear`. With the TV off, the old copy
+gives its mute back when it stops and the new copy mutes again a few seconds later. The details
+are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0 and 0.9.3.
 
 ## Other messages
 
@@ -206,3 +209,9 @@ while still playing sound; the add-on works around this at start. The details ar
 | `start-up switch: skipped (…)` | Gaming mode, the setting switched off, or another CEC stack holding the device. |
 | `start-up switch: not a Kodi start (add-on restarted) -> skipped` | The add-on was updated or reinstalled while Kodi kept running, or installed or enabled after Kodi had been running for more than 3 minutes. The switch only runs when Kodi itself starts. |
 | `start-up switch: no fresh "on" answer in 30 s -> giving up` | None of its checks got a usable "on" or "off": they had no result, didn't run (CEC adapter not ready, or the TV had just sent a message), or the bus reader was restarting at the last one. A check with no answer counts as off (see the line above). |
+| `handed over to the next start of this add-on: …` | The add-on stopped while Kodi kept running (an update, a reinstall, or turning it off and on) and left the input it knew, and a waiting standby countdown, for its next start. |
+| `input handed over by the previous copy of this add-on: X (nothing listened for N.N s)` | After an add-on restart, the new copy took over input X from the old one. |
+| `screensaver countdown handed over: TV standby in N s` | After an add-on restart, the screensaver countdown goes on with the time it had left. |
+| `… from the previous copy of this add-on not used: nothing listened for N.N s (limit 5 s)` | Too long without anyone listening to the TV, for example because the add-on was turned off for a while, or quick restarts added up. The input is unknown again, and the start-up switch doesn't run; a key on the TV remote fixes that. A countdown that was handed over is dropped: no standby until the screensaver starts again. |
+| `… from the previous copy of this add-on not used: another CEC stack holds the device` | See "Kodi says Kodi's CEC Adapter is on". |
+| `… from the previous copy of this add-on not used: the CEC adapter isn't set up (see the lines above)` | The new copy couldn't set up the CEC adapter or the device has no physical address, so it can't hear the TV and doesn't trust the old copy's input. The lines before it say why. |

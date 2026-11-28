@@ -43,7 +43,7 @@ Run it from the repository root, with a memory cap and a time limit:
 ```
 
 `conftest.py` also caps its own address space at 3 GiB, so a runaway test can't take a small
-machine down. At version 0.9.2 the suite has 340 tests; it was last run with Python 3.13.5 and
+machine down. At version 0.9.3 the suite has 388 tests; it was last run with Python 3.13.5 and
 pytest 9.0.3.
 
 | File | Covers |
@@ -52,7 +52,8 @@ pytest 9.0.3.
 | `test_watchdog.py` | When the watchdog checks the TV's power, and when two silent checks become an "off" verdict. |
 | `test_probe_inprocess.py` | The in-process power check: the exact kernel message, error handling, and agreement with the `cec-ctl` reading for every status combination. |
 | `test_active_source_probe.py` | The active-source question before standby: the flag order, answers from other devices and from the TV, and the fake `cec-ctl`'s model of how the kernel routes an answer. |
-| `test_follower_claim.py` | Taking the CEC device: the 5-second retry when it's busy, the shared-mode fallback, and stopping during the retry. |
+| `test_follower_claim.py` | Taking the CEC device: the 5-second retry when it's busy, the shared-mode fallback, stopping during the retry; and for the hand-over: where it sits in the follower's start, which follower marks the moment it heard everything, a failed reopen, and a follower that can't hear the bus. |
+| `test_addon_restart.py` | An add-on restart in a running Kodi: the hand-over of the input and of a waiting countdown, its 5-second limit (also across quick restarts), what is never handed over, and the mute fix running once per Kodi run. |
 | `test_startup_switch.py` | The start-up switch: only after a real Kodi start, only on a fresh "on" at least 10 s after start, `<Active Source>` only, and every way it ends. |
 | `test_probe.py` | Reading `cec-ctl`'s power-status printout (the fallback check). |
 | `test_mute.py` | Mute while the TV is off: who mutes, who unmutes, whose choice wins. |
