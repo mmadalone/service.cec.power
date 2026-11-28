@@ -257,9 +257,10 @@ the latest value decides (`_pause_eval`):
 When the add-on starts, it sets the Home window property `service.cec.power.started`. The
 property lasts as long as Kodi runs. It is not a Kodi start if either holds:
 - the property is already set: the add-on was updated or reinstalled in a running Kodi;
-- Kodi's own process has been running for more than 60 seconds (`_KODI_START_MAX_AGE_S`, read
+- Kodi's own process has been running for more than 3 minutes (`_KODI_START_MAX_AGE_S`, read
   from Linux's `/proc`): for example the add-on was installed, enabled, or updated from a
-  version older than 0.9.2 in a running Kodi.
+  version older than 0.9.2 in a running Kodi. The margin is wide because Kodi can take most of
+  a minute to start its add-ons, for example while the system mounts disks.
 
 In that case nothing happens; with "Switch the TV to Kodi if it is on" on, the add-on logs
 `start-up switch: not a Kodi start (add-on restarted) -> skipped`. Otherwise, with the setting

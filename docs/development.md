@@ -43,7 +43,7 @@ Run it from the repository root, with a memory cap and a time limit:
 ```
 
 `conftest.py` also caps its own address space at 3 GiB, so a runaway test can't take a small
-machine down. At version 0.9.2 the suite has 337 tests; it was last run with Python 3.13.5 and
+machine down. At version 0.9.2 the suite has 340 tests; it was last run with Python 3.13.5 and
 pytest 9.0.3.
 
 | File | Covers |

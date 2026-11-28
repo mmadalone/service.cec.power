@@ -312,6 +312,15 @@ def test_an_old_kodi_is_not_a_kodi_start(env):
     assert env.kodi.window_props.get("service.cec.power.started") == "1"
 
 
+@pytest.mark.parametrize("age, kodi_start", [(120.0, True), (180.0, True), (181.0, False)])
+def test_a_slow_kodi_start_still_counts(env, age, kodi_start):
+    # Kodi can wait most of a minute (for example for the system to mount disks) before it
+    # starts its services; up to 3 minutes still counts as a Kodi start.
+    env.kodi_age = age
+    mon = start(env)
+    assert mon._startup_switch_pending is kodi_start
+
+
 def test_an_unknown_kodi_age_relies_on_the_property(env):
     env.kodi_age = None
     mon = start(env)

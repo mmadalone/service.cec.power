@@ -69,7 +69,7 @@ These checks apply whatever the settings say:
 
 - **Only when Kodi itself starts.** It runs once per Kodi start (after a boot or a Kodi
   restart). It doesn't run when the add-on is installed, enabled, updated or reinstalled in a
-  Kodi that has been running for more than a minute, nor when version 0.9.2 or later is updated
+  Kodi that has been running for more than 3 minutes, nor when version 0.9.2 or later is updated
   or reinstalled in a running Kodi.
 - **It needs a fresh "on".** It decides on its own power checks, about 10, 20 and 30 seconds
   after the add-on started (a few seconds after Kodi). The switch needs a check that finds the

@@ -170,9 +170,10 @@ _STARTUP_SWITCH_STEP_S = 10
 # finds it set (it lives as long as Kodi), so only a real Kodi start switches the TV.
 _STARTED_PROPERTY = _ADDON_ID + ".started"
 # ... and Kodi's own process must be younger than this (an add-on installed, enabled or updated
-# from an older version in a running Kodi finds the property unset too). Kodi starts its
-# services within seconds.
-_KODI_START_MAX_AGE_S = 60
+# from an older version in a running Kodi finds the property unset too). Kodi usually starts
+# its services within seconds, but a start has been seen to wait 44 s for the system's disk
+# service first, so the margin is wide.
+_KODI_START_MAX_AGE_S = 180
 
 
 def _kodi_process_age():

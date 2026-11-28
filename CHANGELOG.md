@@ -9,7 +9,7 @@ JSON-RPC, unaffected).
 
 ## Status: v0.9.2 — switch the TV to Kodi at start, if it is on (2026-11-28)
 
-Offline harness in `tests/`: 337 checks (34 new); 22 planted bugs, each caught (plus one that only
+Offline harness in `tests/`: 340 checks (37 new); 24 planted bugs, each caught (plus one that only
 matters together with its twin: the pending flag and the check list each stop forced checks on
 their own). A Fable review of the change and a doc fact-check found problems, fixed below.
 On-device verification pending.
@@ -23,8 +23,10 @@ On-device verification pending.
   Kodi if it is on", default on, like Kodi's own `activate_source`):
   - Armed once per real Kodi start: the Home window property `service.cec.power.started`
     (lives as long as Kodi) makes an add-on update or reinstall skip it, and so does a Kodi
-    process older than 60 s (`_KODI_START_MAX_AGE_S`, from /proc: an install, enable or update
-    from an older version in a running Kodi finds the property unset).
+    process older than 180 s (`_KODI_START_MAX_AGE_S`, from /proc: an install, enable or update
+    from an older version in a running Kodi finds the property unset). First 60 s; raised
+    because on 2026-11-28 Kodi waited 44 s for the system's disk service (mounting SD card
+    partitions) before starting its add-ons, so the add-on started 49 s after Kodi.
   - The watchdog checks the TV's power itself about 10, 20 and 30 s after the add-on started
     (`_STARTUP_SWITCH_SETTLE_S`, `_STARTUP_SWITCH_STEP_S`; `_STARTUP_CHECK_MAX_S` only supplies
     the 30 in the give-up line), forced even when nothing else is watched. The switch needs a
@@ -481,7 +483,8 @@ Working & confirmed live:
 - Taking the CEC device (0.9.1): `_CLAIM_RETRY_S` (5 s: retry a busy device before the shared-mode
   fallback; Kodi's own stop window), `_CLAIM_RETRY_STEP_S` (0.5 s).
 - Start-up switch (0.9.2): `_STARTUP_SWITCH_SETTLE_S` (10 s before the first check),
-  `_STARTUP_SWITCH_STEP_S` (10 s between the three checks; the last at 30 s).
+  `_STARTUP_SWITCH_STEP_S` (10 s between the three checks; the last at 30 s),
+  `_KODI_START_MAX_AGE_S` (180 s: an older Kodi process means the add-on, not Kodi, started).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
