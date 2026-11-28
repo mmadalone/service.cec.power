@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import resource
 import struct
 import subprocess as real_subprocess
@@ -123,6 +124,7 @@ class FakeClock:
     def __init__(self, start=1000.0):
         self._t = start
         self._lock = threading.Lock()
+        self.on_advance = None  # callable() after each advance (Kodi's main thread catching up)
 
     def monotonic(self):
         with self._lock:
@@ -131,6 +133,8 @@ class FakeClock:
     def advance(self, seconds):
         with self._lock:
             self._t += seconds
+        if self.on_advance is not None:
+            self.on_advance()
 
 
 class FakeKodi:
@@ -158,6 +162,14 @@ class FakeKodi:
         self.wait_calls = 0
         self.on_wait = None            # callable() after each Monitor.waitForAbort clock step
         self.call_guard = None         # callable(what) run before every call into Kodi
+        # Kodi's main thread: posted builtins run in order once due (gui_delay after posting),
+        # and not at all while it waits for the add-on to stop (main_thread_busy).
+        self.posted = []               # (due, command)
+        self._posted_lock = threading.RLock()  # posts and runs come from several threads
+        self.gui_delay = 0.0
+        self.main_thread_busy = False
+        self.blocking_calls = []       # calls that wait on the main thread at the wrong moment
+        clock.on_advance = self.run_posted
         self.profile_dir = None
         self.kodi_settings = {"screensaver.disableforaudio": True}
         self.player_events = []        # Player callbacks queued for the Monitor's thread
@@ -256,6 +268,7 @@ class FakeKodi:
     def restart(self):
         """Kodi itself restarts: a new process, so the Home window properties are gone."""
         self.window_props.clear()
+        self.posted.clear()
 
     def restart_with_saved_mute(self):
         """Kodi 21.3 restart after guisettings saved <mute>true</mute>: Initialize() sets the
@@ -271,6 +284,9 @@ class FakeKodi:
         self.jsonrpc_calls.append((method, params))
         if self.call_guard:
             self.call_guard(method)
+        if method in ("Player.PlayPause", "Player.Open") and self.main_thread_busy:
+            # PlayPause waits on the main thread (SendMsg); Open may (a channel's PIN dialog).
+            self.blocking_calls.append(method + " while Kodi stops the add-on")
         if method == "Application.GetProperties":
             return {"id": 1, "jsonrpc": "2.0",
                     "result": {"volume": self.volume, "muted": self.ae_muted}}
@@ -299,8 +315,34 @@ class FakeKodi:
         self.builtins.append((command, wait))
         if self.call_guard:
             self.call_guard(command)
-        if command == "Mute" and self.messenger_running:
+        if wait:
+            # SendMsg holding Python's shared lock: Kodi hangs if it stops the add-on meanwhile.
+            self.blocking_calls.append("executebuiltin({0}, wait=True)".format(command))
+            self._run_builtin(command)
+            return
+        with self._posted_lock:
+            self.posted.append((self.clock.monotonic() + self.gui_delay, command))
+        self.run_posted()
+
+    def run_posted(self):
+        """Kodi's main thread runs the posted builtins that are due, in order."""
+        with self._posted_lock:
+            if self.main_thread_busy:
+                return
+            now = self.clock.monotonic()
+            while self.posted and self.posted[0][0] <= now:
+                _, command = self.posted.pop(0)
+                self._run_builtin(command)
+
+    def _run_builtin(self, command):
+        if not self.messenger_running:
+            return  # Kodi is quitting: its message queue is stopped, messages are dropped
+        if command == "Mute":
             self._toggle_mute()
+            return
+        match = re.match(r"SetProperty\(([^,]+),([^,]*),home\)$", command)
+        if match:
+            self.window_props[match.group(1)] = match.group(2)
 
 
 class FakeTV:
@@ -684,7 +726,8 @@ class Env:
         # modules, and registered under its real name so the service's imports find it.
         self.common = load_module("cec_common", LIB_DIR / "cec_common.py", monkeypatch)
         self.svc = load_module("cec_power", SERVICE_PY, monkeypatch)
-        self.svc.time = types.SimpleNamespace(monotonic=self.clock.monotonic)
+        self.svc.time = types.SimpleNamespace(monotonic=self.clock.monotonic,
+                                              sleep=self.clock.advance)
         self.svc.subprocess = self.sub
         # The in-process power probe talks to the fake kernel (cec-ctl stays the fallback).
         self.real_cec_open = self.svc._cec_open
@@ -761,6 +804,22 @@ class Env:
         self.kodi.call_guard = guard
         return mon
 
+    def kodi_stops_addon(self, mon=None, from_main_thread=False):
+        """Kodi stops the add-on (turned off, updated, reinstalled): the abort first, then its
+        main thread waits for the add-on (CScriptInvocationManager::Stop) and runs what was
+        posted meanwhile only once the add-on has stopped. from_main_thread: a stop that runs
+        on the main thread itself, which keeps running posted commands while it waits
+        (PythonInvoker.cpp: ProcessMessages). A stop from the add-on screen, an update or a
+        reinstall goes through a job thread instead (the default here)."""
+        mon = mon if mon is not None else self.mon
+        self.kodi.abort.set()
+        self.kodi.main_thread_busy = not from_main_thread
+        try:
+            mon.shutdown()
+        finally:
+            self.kodi.main_thread_busy = False
+        self.kodi.run_posted()
+
     def restart_addon(self, mon, gap=0.5, listened=True, **settings):
         """The add-on restarts while Kodi runs on (an update, a reinstall, off and on): the old
         copy stops (listened=True: its exclusive follower had just found nothing left to read),
@@ -768,7 +827,8 @@ class Env:
         runs the hand-over steps as _follower_supervisor does."""
         if listened:
             mon._quiet_at = self.clock.monotonic()
-        mon.shutdown()
+        self.kodi_stops_addon(mon)
+        self.kodi.abort.clear()  # the new copy has its own Monitor
         self.clock.advance(gap)
         schedules = self.standby_schedules
         mon2 = self.start(**settings)
@@ -899,6 +959,7 @@ def env(tmp_path, monkeypatch):
     world = Env(tmp_path, monkeypatch)
     yield world
     assert world.violations == [], world.violations
+    assert world.kodi.blocking_calls == [], world.kodi.blocking_calls
     world.kodi.abort.set()
     if world.mon is not None:
         world.mon._power_watch_stop.set()

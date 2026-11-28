@@ -312,7 +312,7 @@ def test_unconfirmed_mute_that_did_not_take_is_retried(env, monkeypatch):
     env.run(10)
     assert env.kodi.ae_muted is False and mon._mute_owned is True   # tentative
     env.kodi.messenger_running = True
-    env.run(2)
+    env.run(50)                              # given up after 30 s; the failed read retries later
     assert env.kodi.ae_muted is True and mon._mute_owned is True
 
 
@@ -487,7 +487,7 @@ def test_failed_unmute_is_retried(env):
     env.step(0.1)
     assert env.kodi.ae_muted is True and mon._mute_owned is True
     env.kodi.messenger_running = True
-    env.run(11)
+    env.run(40)                           # the lost toggle is given up after 30 s, then retried
     assert env.kodi.ae_muted is False and mon._mute_owned is False
 
 

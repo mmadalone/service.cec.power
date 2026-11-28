@@ -346,9 +346,9 @@ the follower's last wait.
   `service.cec.power.mute_checked` records that it ran, or that there was no marker to check. A
   later copy skips the toggles; where it would log `cleared …`, it logs `startup: add-on
   restarted while Kodi runs -> nothing to clear`.
-- **A mute the add-on holds** (TV off) is given back by the old copy when it stops, as before.
-  The new copy mutes again a few seconds later (`startup: TV off -> Kodi muted`). Your unmute
-  while the TV is off is kept.
+- **A mute the add-on holds** (TV off) is given back by the old copy: Kodi runs the unmute right
+  after the stop. The new copy mutes again a few seconds later (`startup: TV off -> Kodi
+  muted`). Your unmute while the TV is off is kept.
 
 **Not carried over:** a live channel stopped while the TV was off, and a pause to resume. The
 first update from 0.9.2 or older hands nothing over, because the old copy doesn't write it, and
@@ -520,18 +520,70 @@ doesn't use JSON-RPC `Application.SetMute`: during an AirPlay session Kodi forwa
 sending phone or Mac, and it keeps the volume bar on screen. A mute change that doesn't take is
 retried 10 seconds later.
 
+**Never waiting on Kodi's main thread.** The built-in is posted to Kodi's main thread, followed
+by `SetProperty(service.cec.power.sync,<token>,home)`. Kodi runs posted built-ins in order, so
+once that Home window property shows the token, the toggle has run (`_post_mute`,
+`_wait_mute_post`). The add-on waits for that at most 2 seconds, polling, and never runs a
+built-in with "wait".
+- **Why:** while Kodi stops the add-on (turned off, updated, reinstalled), its main thread waits
+  for the add-on. A waiting built-in holds Python's shared lock meanwhile, and Kodi hung for
+  good (fixed in 0.9.3; see the changelog).
+- **Kodi slow:** a toggle Kodi hasn't run within 2 seconds counts as unconfirmed. The add-on
+  sends no other toggle and the watchdog decides nothing about the mute until Kodi has run it.
+- **Kodi stuck:** if the marker still hasn't shown after 30 seconds (`_MUTE_POST_LOST_S`), the
+  add-on posts a fresh marker behind it, and again every 30 seconds. Log: `a posted mute toggle
+  hasn't run in Kodi for 30 s -> checking that Kodi runs posted commands`.
+  - Once a marker shows, nothing the add-on posted is still waiting in Kodi, and it reads the
+    mute afresh: `Kodi runs posted commands again -> reading the mute afresh`.
+  - Until then, where the toggle leaves the mute counts as unknown. Kodi drops posted messages
+    only while it quits.
+- **In the start-up check after a Kodi start** (before the Kodi 21 workaround below has run in
+  this Kodi run), a toggle may only clear Kodi's restored mute flag. So the add-on doesn't assume
+  where that toggle leaves the mute until Kodi has run it.
+- **Once Kodi stops the add-on** (`abortRequested`), the watchdog changes no mute, and the add-on
+  starts no pause, resume or tune-in: `Player.PlayPause` waits on Kodi's main thread, and so can
+  `Player.Open` with a channel. A stop that begins during the one frame a pause is in flight
+  costs a 5-second freeze, which Kodi recovers from.
+
 **Across restarts.** Kodi saves its mute state with its settings before add-ons are told to stop.
 So the add-on keeps a marker file, `tv_off_muted`, in its data folder:
 - `held` is written before it mutes (in the start-up check, right after);
 - `released` is written when it gives the mute back;
 - `override` is added while the user has unmuted during the current TV-off period.
 
+**When the add-on stops while it holds the mute**, it works from the state Kodi will be in,
+counting a toggle that is still waiting:
+- **Muted:** it posts the unmute, which Kodi runs right after the stop, writes `released`, and
+  logs `add-on stopping -> Kodi unmutes once the add-on has stopped`.
+- **Unmuted:** Kodi is unmuted already, or the waiting toggle unmutes it. It posts nothing,
+  writes `released`, and logs `add-on stopping -> Kodi unmuted`.
+- **Unknown:** a toggle from the start-up check after a Kodi start, a fresh marker still waiting
+  (Kodi stuck for 30 seconds or more), or a mute that can't be read. It posts nothing, keeps
+  `held`, and the next start sorts it out. Log: `add-on stopping: could not unmute Kodi`.
+- **When Kodi itself quits**, it has already saved the mute: the add-on posts nothing, logs
+  `Kodi is quitting while this add-on holds the mute -> the next start clears it`, and keeps
+  `held`. The next start's check clears the mute.
+
 If the marker exists at the next start, the add-on waits at least 3 seconds and until the TV
 state is known (at most 30 seconds). Then it uses the marker to tell its own saved mute from the
 user's. It also works around a Kodi 21 bug: Kodi restores a saved mute only into an internal
 flag, so it starts audible but "muted" inside, and its next mute toggle only clears that flag.
-This workaround runs once per Kodi run (see "When the add-on restarts in a running Kodi"). The
-full rules are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0.
+
+The workaround's toggles go out one at a time. If Kodi is slow, the next watchdog pass carries on,
+and the check counts as done only once they have run. Meanwhile the marker says `held`: a copy
+stopped between the two toggles may leave Kodi muted, and the next copy then treats that mute as
+the add-on's.
+
+When the add-on is stopped during the fix (not when Kodi quits):
+- **Toggle 1 has run and muted Kodi:** it posts toggle 2, which Kodi runs right after the stop,
+  and puts the marker back.
+- **Toggle 2 is already posted, or toggle 1 left Kodi audible:** it only puts the marker back.
+- **Toggle 1 is still waiting:** it logs `add-on stopping during the start-up mute fix -> the
+  next start checks the mute` and leaves `held`.
+
+When the fix ends with Kodi audible, the marker no longer says `held`. This workaround runs once
+per Kodi run (see "When the add-on restarts in a running Kodi"). The full rules are in
+[CHANGELOG.md](../CHANGELOG.md) under 0.8.0.
 
 ## TV remote and speaker wake
 

@@ -183,8 +183,18 @@ If the marker file existed when the add-on started, it logs what it did in lines
 while still playing sound; the add-on works around this at start, once per Kodi run. After an
 add-on restart in a running Kodi it skips that workaround: where it would log `cleared …`, it logs
 `startup: add-on restarted while Kodi runs -> nothing to clear`. With the TV off, the old copy
-gives its mute back when it stops and the new copy mutes again a few seconds later. The details
-are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0 and 0.9.3.
+gives its mute back right after it stops and the new copy mutes again a few seconds later. The
+details are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0 and 0.9.3.
+
+## Kodi froze when the add-on was turned off or updated
+
+Fixed in 0.9.3. Before it, Kodi could hang for good when the add-on was stopped (turned off,
+updated, reinstalled):
+- while it held the mute, that is with the TV off;
+- or during a speaker wake started while Kodi was muted.
+
+Kodi's log then ends with `CPythonInvoker(…service_entry.py): script didn't stop in 5 seconds -
+let's kill it` (`…service.py` in 0.8.0). Restart Kodi to recover, and update the add-on.
 
 ## Other messages
 
@@ -215,3 +225,7 @@ are in [CHANGELOG.md](../CHANGELOG.md) under 0.8.0 and 0.9.3.
 | `… from the previous copy of this add-on not used: nothing listened for N.N s (limit 5 s)` | Too long without anyone listening to the TV, for example because the add-on was turned off for a while, or quick restarts added up. The input is unknown again, and the start-up switch doesn't run; a key on the TV remote fixes that. A countdown that was handed over is dropped: no standby until the screensaver starts again. |
 | `… from the previous copy of this add-on not used: another CEC stack holds the device` | See "Kodi says Kodi's CEC Adapter is on". |
 | `… from the previous copy of this add-on not used: the CEC adapter isn't set up (see the lines above)` | The new copy couldn't set up the CEC adapter or the device has no physical address, so it can't hear the TV and doesn't trust the old copy's input. The lines before it say why. |
+| `add-on stopping -> Kodi unmutes once the add-on has stopped` | The add-on was stopped while it held the mute. Kodi runs the unmute right after the stop (when Kodi itself quits, the next start clears the mute instead). |
+| `a posted mute toggle hasn't run in Kodi for 30 s -> checking that Kodi runs posted commands` | Kodi didn't run a mute toggle within 30 seconds: its main thread is stuck or very busy. The add-on posts a fresh marker every 30 seconds until Kodi runs one. |
+| `Kodi runs posted commands again -> reading the mute afresh` | Kodi ran that fresh marker, so nothing the add-on posted is still waiting; it reads the mute again and goes on. |
+| `add-on stopping during the start-up mute fix -> the next start checks the mute` | The add-on was stopped while Kodi still had to run the first toggle of the Kodi 21 mute workaround. The marker says `held`, and the next start repairs the mute if needed. |

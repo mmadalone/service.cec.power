@@ -187,6 +187,19 @@ _PA_RE = re.compile(r"^[0-9a-f]\.[0-9a-f]\.[0-9a-f]\.[0-9a-f]$")
 # Set once Kodi 21's restored-mute flag has been dealt with in this Kodi run (see
 # _startup_mute_check), so a later copy of the add-on doesn't toggle the mute for it again.
 _MUTE_CHECKED_PROPERTY = _ADDON_ID + ".mute_checked"
+# Mute toggles are posted to Kodi's main thread, never run with executebuiltin(..., True): that
+# call holds Python's shared lock while it waits for the main thread, and while Kodi stops this
+# add-on (an update, a reinstall, turning it off) the main thread waits for the add-on, so Kodi
+# hangs for good (CScriptInvocationManager::Stop keeps its lock through CPythonInvoker::stop,
+# whose 5 s kill needs that shared lock). A SetProperty posted after the Mute shows when Kodi
+# has run it (posted builtins run in order); the add-on waits for that at most _BUILTIN_SYNC_S.
+_SYNC_PROPERTY = _ADDON_ID + ".sync"
+_BUILTIN_SYNC_S = 2.0
+_BUILTIN_SYNC_STEP_S = 0.02
+# A posted toggle whose marker hasn't shown after this long gets a fresh marker (no Mute) posted
+# behind it: once that one shows, everything posted before it has run or been dropped (Kodi drops
+# posted messages only while it quits), and the mute is read again.
+_MUTE_POST_LOST_S = 30.0
 
 
 def _kodi_process_age():
@@ -550,6 +563,15 @@ class CECMonitor(xbmc.Monitor):
         self._wake_until = None
         self._wake_prior = None  # (volume, muted) from before the boost
         self._mute_owned = False           # this add-on muted Kodi and still holds that mute
+        # The last marker posted and not seen yet: (token, the mute state once it has run or
+        # None if unknown, when, a marker posted alone); under _wake_lock, like every mute
+        # change. See _post_mute.
+        self._mute_post = None
+        self._sync_id = "{0:x}".format(int(time.monotonic() * 1000000))
+        self._sync_count = 0
+        # Start-up mute fix in progress (see _startup_mute_check): 0 none, 1 or 2 toggles posted.
+        self._mute_fix_step = 0
+        self._fix_held = False
         self._mute_override_epoch = None   # someone unmuted during this TV-off period
         self._seen_muted = None            # Kodi's mute at the last check (None = don't compare)
         self._mute_retry_after = 0.0
@@ -1787,8 +1809,8 @@ class CECMonitor(xbmc.Monitor):
                 if pa_str == self._acted_pa:
                     return
                 self._acted_pa = pa_str
-            if self._stopping:
-                return
+            if self._stopping or self.abortRequested():
+                return  # Player.PlayPause waits on Kodi's main thread, busy while Kodi stops us
             try:
                 if pa_str == self.phys_addr:
                     self._maybe_resume()
@@ -1848,7 +1870,10 @@ class CECMonitor(xbmc.Monitor):
         return self.tv_off_video != _TV_OFF_KEEP or self.tv_off_livetv != _TV_OFF_KEEP
 
     def _tv_off_blocked(self):
-        return self._stopping or self._quitting or self._read_gaming_property()
+        # abortRequested: Kodi is stopping the add-on (its main thread waits for it), so no
+        # Player.PlayPause or Player.Open, which can wait on that thread.
+        return self._stopping or self._quitting or self.abortRequested() \
+            or self._read_gaming_property()
 
     def _video_item(self):
         """The video Kodi has loaded (JSON-RPC), or None."""
@@ -2284,7 +2309,8 @@ class CECMonitor(xbmc.Monitor):
             else:
                 self._log("speaker wake: volume changed to {0} during the boost; "
                           "keeping it".format(now_volume), force=True)
-            if muted and not now_muted:
+            # Stopping: _release_mute_on_stop gives this add-on's own mute back anyway.
+            if muted and not now_muted and not (self.abortRequested() and self._mute_owned):
                 self._set_mute(True)
         except Exception as exc:
             self._log("speaker wake restore failed: {0}".format(exc),
@@ -2301,7 +2327,7 @@ class CECMonitor(xbmc.Monitor):
                       xbmc.LOGWARNING, force=True)
             return None
 
-    def _set_mute(self, target):
+    def _set_mute(self, target, sure=True):
         """Bring Kodi's mute to `target`. True: Kodi now reports it; False: it doesn't, or
         nothing was done; None: toggled, but the state couldn't be read back. Call with
         _wake_lock held (the single lock for this add-on's mute and volume changes).
@@ -2312,19 +2338,79 @@ class CECMonitor(xbmc.Monitor):
         (AirTunesServer.cpp), and it keeps the volume bar on screen while muted. The builtin
         is a plain toggle, so read the real state first and check it after.
 
-        wait=True returns once Kodi's GUI thread has run it (at once after Kodi stopped its
-        message queue on quit) and, in Kodi 21, holds Python's shared lock meanwhile: call it
-        rarely, never from the CEC follower thread, and not once Kodi is quitting."""
+        The toggle is posted and confirmed by a marker (see _post_mute), never run with
+        wait=True. None also while an earlier toggle hasn't run yet: no second one is stacked
+        on it. sure=False: right after a Kodi start a toggle may only clear Kodi's restored
+        mute flag, so the state it leads to is unknown until it has run. Never call it from
+        the CEC follower thread, and not once Kodi is quitting."""
         if self._quitting:
             return False
+        if not self._mute_post_landed():
+            return None
         current = self._muted()
         if current is None:
             return False
         if current is target:
             return True
-        xbmc.executebuiltin("Mute", True)
+        self._post_mute(target if sure else None)
+        if not self._wait_mute_post():
+            return None
         after = self._muted()
         return None if after is None else after is target
+
+    def _post_mute(self, expect):
+        """Post a Mute toggle and, after it, a marker: SetProperty of _SYNC_PROPERTY to a token
+        of this call. Kodi's main thread runs posted builtins in order, so the marker shows
+        that the toggle ran. expect: the mute state it leads to (None if unknown). Call with
+        _wake_lock held."""
+        xbmc.executebuiltin("Mute")
+        self._post_marker(expect)
+
+    def _post_marker(self, expect, alone=False):
+        """Post SetProperty(_SYNC_PROPERTY, a new token) and wait for it (_mute_post_landed)."""
+        self._sync_count += 1
+        token = "{0}-{1}".format(self._sync_id, self._sync_count)
+        self._mute_post = (token, expect, time.monotonic(), alone)
+        xbmc.executebuiltin("SetProperty({0},{1},home)".format(_SYNC_PROPERTY, token))
+
+    def _mute_post_landed(self):
+        """True when nothing this add-on posted is still queued in Kodi: the last marker has
+        been seen. A marker missing for _MUTE_POST_LOST_S gets a fresh one behind it, and the
+        state the toggle leads to counts as unknown until that one shows."""
+        post = self._mute_post
+        if post is None:
+            return True
+        token, _, posted_at, alone = post
+        if self._home_window.getProperty(_SYNC_PROPERTY) == token:
+            self._mute_post = None
+            if alone:
+                self._log("Kodi runs posted commands again -> reading the mute afresh",
+                          force=True)
+            return True
+        if time.monotonic() - posted_at >= _MUTE_POST_LOST_S:
+            self._log("a posted mute toggle hasn't run in Kodi for {0:.0f} s -> checking that "
+                      "Kodi runs posted commands".format(_MUTE_POST_LOST_S),
+                      xbmc.LOGWARNING, force=True)
+            self._post_marker(None, alone=True)
+        return False
+
+    def _wait_mute_post(self):
+        """Wait up to _BUILTIN_SYNC_S for Kodi to run the posted toggle; False at once while
+        Kodi stops the add-on (it only runs it afterwards). time.sleep, not waitForAbort:
+        waitForAbort runs Kodi's pending callbacks in between, which could come back into this
+        add-on while it holds _wake_lock."""
+        end = time.monotonic() + _BUILTIN_SYNC_S
+        while not self._mute_post_landed():
+            if self.abortRequested() or time.monotonic() >= end:
+                return False
+            time.sleep(_BUILTIN_SYNC_STEP_S)
+        return True
+
+    def _predicted_muted(self):
+        """Kodi's mute once the posted toggle (if any) has run; None if unknown."""
+        if not self._mute_post_landed():
+            return self._mute_post[1]  # after the check: it may have posted a fresh marker
+        return self._muted()
 
     def _mute_desired(self, tv, has_video, audio_only, now):
         """(desired, reason): True = Kodi should be muted, False = this add-on's mute should
@@ -2350,13 +2436,15 @@ class CECMonitor(xbmc.Monitor):
         this add-on made: it mutes only an unmuted Kodi and then owns that mute, and it
         unmutes only while it still owns it. An unmute by anyone else while the TV is off
         wins until the TV has been on again."""
-        if self._quitting or self._stopping:
-            return
+        if self._quitting or self._stopping or self.abortRequested():
+            return  # (once Kodi stops the add-on, _release_mute_on_stop has the last word)
         with self._wake_lock:
             boost = self._wake_thread is not None
             if self._mute_startup_pending:
                 if boost or not self._startup_mute_check(desired, tv, epoch, now):
                     return  # (a boost's end kicks the watchdog)
+            if not self._mute_post_landed():
+                return  # Kodi hasn't run the last toggle yet: decide once it has
             if now < self._mute_retry_after:
                 return
             self._mute_retry_after = 0.0
@@ -2452,19 +2540,22 @@ class CECMonitor(xbmc.Monitor):
         (Application.cpp Initialize: GetActiveAE()->SetMute(appVolume->IsMuted()), since
         PR #21938). Kodi then starts audible but "muted" inside, and its next mute toggle
         just clears that flag, so the mute key seems dead once. Toggles below fix that."""
+        if self._mute_fix_step:
+            return self._continue_mute_fix(desired, epoch)
         waited = now - self._started_at
         if waited < _STARTUP_CHECK_MIN_S:
             return False  # let Kodi's main loop get going
         if desired is None and waited < _STARTUP_CHECK_MAX_S:
             return False  # TV state not known yet
+        if not self._mute_post_landed():
+            return False
         muted = self._muted()
         if muted is None:
             return False
         held, override = self._marker_state
-        self._mute_startup_pending = False
-        self._home_window.setProperty(_MUTE_CHECKED_PROPERTY, "1")
         self._seen_muted = muted
         if muted:
+            self._mute_check_done()
             # Kodi 21 always starts unmuted, so this is an add-on restart without a Kodi
             # restart. Only a mute the marker says this add-on still held is ours.
             if held and desired:
@@ -2472,24 +2563,34 @@ class CECMonitor(xbmc.Monitor):
                 self._log("startup: Kodi is muted and the TV is off -> keeping this "
                           "add-on's mute", force=True)
             elif held:
-                if self._set_mute(False):
+                result = self._set_mute(False)
+                if result:
                     self._seen_muted = False
                     self._delete_marker()
                     self._log("startup: TV on -> gave back this add-on's mute", force=True)
                 else:
                     self._mute_owned = True  # the normal path retries
+                    if result is None:
+                        # Posted, not run yet: when it lands it is this add-on's unmute, not
+                        # the user's (confirmed on a later pass, like the normal unmute).
+                        self._seen_muted = None
+                        self._mute_retry_after = now + _TV_WATCH_TICK_S
             else:
                 self._delete_marker()
                 self._log("startup: Kodi is muted -> leaving that mute to you", force=True)
             return True
         if desired and not override:
+            self._mute_check_done()
             # The first toggle may only clear Kodi's internal flag: allow a second one.
-            result = self._set_mute(True)
+            sure = self._mute_fix_done  # after an earlier copy there is no such flag
+            result = self._set_mute(True, sure=sure)
             if result is False:
-                result = self._set_mute(True)
+                result = self._set_mute(True, sure=sure)
             if result is not False:
                 self._mute_owned = True
                 self._seen_muted = result or None
+                if result is None:
+                    self._mute_retry_after = now + _TV_WATCH_TICK_S
                 self._save_marker(held=True)
                 self._log("startup: TV off -> Kodi muted", force=True)
             else:
@@ -2500,16 +2601,66 @@ class CECMonitor(xbmc.Monitor):
         # toggle clears it without an audible change; if not, it mutes and the second toggle
         # unmutes again. Only after a Kodi start: an earlier copy of the add-on in this Kodi run
         # already did it, and a toggle now would only flick the sound off and on.
-        if not self._quitting and not self._mute_fix_done:
-            xbmc.executebuiltin("Mute", True)
+        if self._quitting or self._mute_fix_done:
+            return self._mute_check_outcome(desired, epoch, held)
+        # The marker says "held" while the fix runs: a copy stopped between the two toggles
+        # may leave Kodi muted, and the next copy then treats that mute as this add-on's.
+        self._fix_held = held
+        self._save_marker(held=True)
+        self._mute_fix_step = 1
+        self._post_mute(None)
+        return self._continue_mute_fix(desired, epoch, fresh=True)
+
+    def _continue_mute_fix(self, desired, epoch, fresh=False):
+        """The start-up fix's toggles, one at a time. False while Kodi hasn't run the posted
+        one yet: the watchdog's next pass continues here, without waiting again (fresh: just
+        posted, so wait). Call with _wake_lock held."""
+        if not (self._wait_mute_post() if fresh else self._mute_post_landed()):
+            return False
+        if self._mute_fix_step == 1:
+            muted = self._muted()
+            if muted is None:
+                return False
+            if muted:
+                self._post_mute(False)
+                self._mute_fix_step = 2  # only once posted (see _stop_mute_fix)
+                if not self._wait_mute_post():
+                    return False
+        self._mute_fix_step = 0
+        self._save_marker(held=self._fix_held)
+        return self._mute_check_outcome(desired, epoch, self._fix_held)
+
+    def _stop_mute_fix(self):
+        """Add-on stopping during the start-up fix (with _wake_lock). After toggle 1 has run
+        and muted Kodi, post toggle 2 (Kodi runs it after the stop) and put the marker back.
+        Toggle 1 still waiting: its outcome is unknown, so the marker stays "held" and the next
+        start sorts it out."""
+        step, self._mute_fix_step = self._mute_fix_step, 0
+        if step == 1:
+            if not self._mute_post_landed():
+                self._log("add-on stopping during the start-up mute fix -> the next start "
+                          "checks the mute", force=True)
+                return
             if self._muted():
-                xbmc.executebuiltin("Mute", True)
+                self._post_mute(False)
+        self._save_marker(held=self._fix_held)
+
+    def _mute_check_done(self):
+        """The start-up mute check is over for this copy and, for later copies, this Kodi run."""
+        self._mute_startup_pending = False
+        self._home_window.setProperty(_MUTE_CHECKED_PROPERTY, "1")
+
+    def _mute_check_outcome(self, desired, epoch, held):
+        """End of the start-up check once Kodi is unmuted (or should be)."""
+        self._mute_check_done()
+        override = bool(self._marker_state and self._marker_state[1])
         if self._muted():
             self._seen_muted = True
             self._log("startup: could not clear the mute left from the last session",
                       xbmc.LOGWARNING, force=True)
         elif desired and override:
             # The user had unmuted during this TV-off period before Kodi restarted.
+            self._save_marker(held=False)  # Kodi is audible: nothing of this add-on's is on
             self._mute_override_epoch = epoch
             self._log("startup: TV still off and you had unmuted Kodi -> leaving the sound on",
                       force=True)
@@ -2525,10 +2676,14 @@ class CECMonitor(xbmc.Monitor):
         return True
 
     def _release_mute_on_stop(self):
-        """Add-on stopping: give back a mute this add-on holds. Works when the add-on is
-        disabled or updated; when Kodi quits it has already saved the mute and ignores
-        changes, so the marker stays "held" and the next start cleans up."""
+        """Add-on stopping: give back a mute this add-on holds. When Kodi stops the add-on
+        (disabled, updated, reinstalled), its main thread waits for the add-on, so the unmute
+        is posted and runs right after the stop; the state it leads to counts, including a
+        toggle posted earlier that hasn't run yet. When Kodi quits it has already saved the
+        mute and drops changes, so the marker stays "held" and the next start cleans up."""
         with self._wake_lock:
+            if self._mute_fix_step and not self._quitting:
+                self._stop_mute_fix()
             if not self._mute_owned:
                 return
             if self._quitting:
@@ -2543,12 +2698,20 @@ class CECMonitor(xbmc.Monitor):
                 self._save_marker(held=False)
                 self._log("add-on stopping -> Kodi stays unmuted after speaker wake",
                           force=True)
-            elif self._set_mute(False):
-                self._save_marker(held=False)
-                self._log("add-on stopping -> Kodi unmuted", force=True)
             else:
-                self._log("add-on stopping: could not unmute Kodi", xbmc.LOGWARNING,
-                          force=True)
+                muted = self._predicted_muted()
+                if muted is None:
+                    self._log("add-on stopping: could not unmute Kodi", xbmc.LOGWARNING,
+                              force=True)
+                    return
+                if muted:
+                    self._post_mute(False)
+                self._save_marker(held=False)
+                if not muted or (self._wait_mute_post() and self._muted() is False):
+                    self._log("add-on stopping -> Kodi unmuted", force=True)
+                else:
+                    self._log("add-on stopping -> Kodi unmutes once the add-on has stopped",
+                              force=True)
 
     def _marker_path(self):
         return os.path.join(self._profile_dir, _MUTE_MARKER)

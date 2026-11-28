@@ -9,9 +9,70 @@ JSON-RPC, unaffected).
 
 ## Status: v0.9.3 — keep what the add-on knows across an add-on restart (2026-11-28)
 
-Offline harness in `tests/`: 388 checks (48 new); 24 planted bugs, each caught. A Fable review
-of the plan found six problems, fixed before the code was written, and a Fable review of the code
-found four more, fixed with tests (both listed below). On-device verification pending.
+Offline harness in `tests/`: 417 checks (77 new); 47 planted bugs, each caught. The hand-over had
+its own reviews: a Fable review of the plan found six problems, fixed before the code was written,
+and a Fable review of the code found four more, fixed with tests (see "From the plan review" and
+"From the code review" below the hang block). The live checks found a Kodi hang that dates from
+0.8.0 (next item), fixed in this release after its own reviews (listed inside that block).
+On-device verification of the fix pending.
+
+- **Kodi hang when the add-on stops while it holds the mute** (since 0.8.0; seen 2026-11-28
+  16:33 when the add-on was turned off with the TV off; gdb):
+  - **The deadlock:**
+    - `shutdown()` → `_release_mute_on_stop` → `executebuiltin("Mute", True)` waits in
+      `CApplicationMessenger::SendMsg` for the main thread, holding the GIL (no
+      `DelayedCallGuard`, ModuleXbmc.cpp).
+    - Kodi's job thread in `CScriptInvocationManager::Stop` holds the manager lock through
+      `CPythonInvoker::stop`. After 5 s ("let's kill it") it waits for the GIL.
+    - The main thread in `CScriptInvocationManager::Process` waits for that lock. It hits
+      every disable, update or reinstall while the add-on holds the mute (TV off), and a stop
+      during a speaker wake started while Kodi was muted, including automatic updates.
+  - **The fix:** mute toggles are posted (`_post_mute`), followed by `SetProperty(
+    service.cec.power.sync,<token>,home)`. Posted built-ins run in order, so the add-on polls
+    that property to know the toggle ran (`_wait_mute_post`: `time.sleep`, not `waitForAbort`,
+    which runs Kodi callbacks while `_wake_lock` is held; 2 s cap).
+    - No new toggle while one is pending (`_set_mute` returns None; the watchdog waits).
+    - A marker missing for `_MUTE_POST_LOST_S` (30 s) gets a fresh one (no Mute) behind it, every
+      30 s. Once one shows, nothing posted is still queued, and the mute is read afresh. Until
+      then the toggle's outcome is unknown (`_predicted_muted` None).
+    - Right after a Kodi start (`sure=False`, before the Kodi 21 fix ran in this Kodi run), a
+      toggle's outcome is unknown too: it may only clear the restored flag.
+    - At stop, the unmute is posted for the state Kodi will be in (`_predicted_muted`) and the
+      marker says `released`.
+    - A speaker-wake boost cut short by the stop doesn't put the add-on's own mute back.
+    - The start-up fix runs toggle by toggle and can carry on at the next pass (`_mute_fix_step`).
+      `mute_checked` is set only when it's done, and the marker says `held` meanwhile.
+    - Once `abortRequested()`: no mute change (`_reconcile_mute`) and no `Player.PlayPause`
+      (`_pause_eval`). `_tv_off_blocked` blocks the TV-off steps and `Player.Open` (`_retune`).
+  - **Harness:** the fake Kodi runs posted built-ins in order after `gui_delay`, holds them while
+    `main_thread_busy`, and fails a test on any waiting built-in, or on `Player.PlayPause` /
+    `Player.Open` while Kodi stops the add-on. `Env.kodi_stops_addon()` and `restart_addon()`
+    stop the add-on the way Kodi does.
+  - **Review:** a Fable review of the plan found six problems:
+    1. `waitForAbort` re-entering callbacks under `_wake_lock`;
+    2. toggles stacking while Kodi is slow;
+    3. a start fix that couldn't resume;
+    4. a stop between the fix toggles;
+    5. a "held" marker adopting your later mute;
+    6. `Player.Open`'s PIN dialog.
+
+    All six are fixed.
+  - **A Fable review of the code** found no remaining path to a hang, and five ways to end with
+    the wrong mute, all needing a narrow timing window. All are fixed with tests:
+    1. A stop while the first start-up mute was pending posted a second toggle on a guess. Its
+       outcome is now unknown (`sure=False`), so nothing is posted and the marker stays `held`.
+    2. A stop during the start-up fix left Kodi muted. `_stop_mute_fix` now posts toggle 2 once
+       toggle 1 has muted, and `_mute_fix_step` becomes 2 only after it is posted.
+    3. An interrupted fix left the marker `held` behind. The override outcome now clears it.
+    4. A start-up unmute taking over 2 s was taken for your unmute, so no mute came until the
+       TV had been on. `_seen_muted` is now None, as in the normal unmute.
+    5. A pending toggle was given up blindly after 30 s, so a late one could flip the result at a
+       stop. The fresh marker replaces that.
+
+    Also: a resumed fix pass no longer waits another 2 s under `_wake_lock`; the fake Kodi's queue
+    is locked; and a stop from Kodi's main thread (which keeps running posted commands) is
+    tested. `_predicted_muted` checks the marker before reading the pending toggle (that check
+    may post the fresh one). In all, 23 planted bugs, each caught.
 
 - **Why:** an add-on restart in a running Kodi (an update, a reinstall, off and on) started a
   copy that didn't know the TV's input. On 2026-11-28 a restart at 14:45 was followed by a
@@ -377,13 +438,15 @@ being off while a video played on Kodi's input.
   toggle, and toggle back if that muted (ends audible, mute key works); Kodi already muted →
   adopt (TV off) or leave it to the user (TV on).
 - **Stopping the add-on** (disable/update) gives a held mute back; on Kodi quit (System.OnQuit)
-  it leaves it for the next start. Shutdown now signals every thread first and joins against
-  one ~4 s deadline (Kodi allows 5 s); a watchdog pass that outlives it can no longer mute or
-  pause.
+  it leaves it for the next start. (Corrected in 0.9.3: giving it back with a waiting built-in
+  during the stop could hang Kodi for good; it is posted now.)
+  Shutdown now signals every thread first and joins against one ~4 s deadline (Kodi allows 5 s); a
+  watchdog pass that outlives it can no longer mute or pause.
 - **Mute builtin and Python's lock**: `executebuiltin(..., True)` holds the Python GIL (shared
   by all add-ons) while Kodi's GUI thread runs it (no DelayedCallGuard in Kodi 21's binding).
   So it is used rarely, never on the CEC follower thread (a held speaker-wake key now starts
-  the boost on its own thread) and not after System.OnQuit.
+  the boost on its own thread) and not after System.OnQuit. (Since 0.9.3 it isn't used at all:
+  toggles are posted and confirmed by a marker.)
 - **Quitting Kodi** with the screensaver running no longer turns the TV on (0.7.0 woke it:
   Kodi closes the screensaver while it quits; System.OnQuit arrives first and is now honoured).
 - **Also**: One-Touch-Play on resume also when the TV is known off (after our own standby the
@@ -556,6 +619,9 @@ Working & confirmed live:
   `_KODI_START_MAX_AGE_S` (180 s: an older Kodi process means the add-on, not Kodi, started).
 - Add-on restart hand-over (0.9.3): `_HANDOVER_MAX_GAP_S` (5 s in all without anyone listening
   to the bus; measured gaps 0.3-0.6 s).
+- Posted mute toggles (0.9.3): `_BUILTIN_SYNC_S` (2 s waiting for Kodi to run one),
+  `_BUILTIN_SYNC_STEP_S` (0.02 s polling), `_MUTE_POST_LOST_S` (30 s before a fresh marker is
+  posted behind a missing one).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -594,7 +660,9 @@ Working & confirmed live:
 - **0.9.2** — at a real Kodi start, a TV that is on is switched to Kodi (`<Active Source>`, never a
   wake) so the input is known for the first standby.
 - **0.9.3** — an add-on restart in a running Kodi hands the input and a waiting standby countdown
-  to the new copy (5 s limit); Kodi 21's mute workaround runs once per Kodi run.
+  to the new copy (5 s limit); Kodi 21's mute workaround runs once per Kodi run; mute toggles
+  are posted and confirmed by a marker, never run with "wait" (fixes a Kodi hang when the add-on
+  stopped while holding the mute, there since 0.8.0).
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 

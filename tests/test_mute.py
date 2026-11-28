@@ -23,7 +23,8 @@ def test_idle_tv_off_mutes_once_with_the_builtin(env):
     assert env.kodi.ae_muted is True and env.kodi.m_muted is True
     assert mon._mute_owned is True
     assert env.mute_builtins() == 1
-    assert env.kodi.builtins[-1] == ("Mute", True)
+    assert ("Mute", False) in env.kodi.builtins       # posted, never wait=True
+    assert not any(wait for _, wait in env.kodi.builtins)
     assert jsonrpc_setmute_calls(env) == []        # never JSON-RPC SetMute (AirPlay DACP)
     assert env.marker_path().exists()
     assert "TV off -> Kodi muted" in env.log_text()
@@ -121,15 +122,17 @@ def test_override_lapses_after_a_quick_on_off_cycle_between_passes(env):
 def test_muting_is_not_retried_at_once_when_it_did_not_take(env):
     mon = env.start()
     env.step()
-    env.kodi.messenger_running = False  # Kodi ignores the toggle (e.g. quitting)
+    env.kodi.messenger_running = False  # Kodi drops the posted toggle (only while quitting)
     env.tv.power = "silent"
     env.run(10)
-    assert mon._mute_owned is False and env.kodi.ae_muted is False
+    assert env.kodi.ae_muted is False
     tries = env.mute_builtins()
-    env.run(5)
-    assert env.mute_builtins() == tries
+    env.run(15)
+    assert env.mute_builtins() == tries          # no new toggle while the last one is pending
     env.kodi.messenger_running = True
-    env.run(6)
+    env.run(15)                                  # after 30 s a fresh marker runs: muted again
+    assert "a posted mute toggle hasn't run in Kodi for 30 s" in env.log_text()
+    assert "Kodi runs posted commands again -> reading the mute afresh" in env.log_text()
     assert env.kodi.ae_muted is True and mon._mute_owned is True
 
 

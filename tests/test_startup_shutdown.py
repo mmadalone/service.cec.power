@@ -120,7 +120,7 @@ def test_marker_is_written_before_the_first_mute(env):
     env.svc.xbmc.executebuiltin = spy
     env.tv.power = "silent"
     env.run(10)
-    assert mon._mute_owned is True and seen == [True]
+    assert mon._mute_owned is True and seen and all(seen)   # Mute and its marker
 
 
 def test_unreadable_profile_folder_does_not_break_muting(env):
@@ -166,8 +166,14 @@ def test_quit_without_the_onquit_notification_is_harmless(env):
     mon = owned_mute(env)
     env.kodi.messenger_running = False
     mon.shutdown()
-    assert env.kodi.ae_muted is True and env.marker_path().exists()
-    assert "could not unmute Kodi" in env.log_text()
+    assert env.kodi.ae_muted is True and env.marker_path().exists()   # the toggle was dropped
+    assert "add-on stopping -> Kodi unmutes once the add-on has stopped" in env.log_text()
+    env.kodi.restart_with_saved_mute()    # Kodi saved its mute; it starts "muted" inside
+    env.kodi.messenger_running = True
+    env.start()
+    env.run(5)                            # the TV is still off: muted again, flag and sound alike
+    assert env.kodi.m_muted is True and env.kodi.ae_muted is True
+    assert "startup: TV off -> Kodi muted" in env.log_text()
 
 
 def test_shutdown_stops_a_running_watchdog_quickly(env):
