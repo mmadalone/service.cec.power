@@ -45,8 +45,8 @@ On-device verification pending.
     gives up).
 - **Behaviour changes:** the TV is switched to Kodi at a Kodi start when it is on and its input
   unknown (this can pull it off a console unless gaming mode is on, as the old start hook did).
-  Planned with this release on the test box: the systemd hook's start command goes, so after a
-  Kodi restart the TV stays off (the stop hook's standby) until it is turned on.
+  On the test box the systemd hook's start command was removed with this release (2026-11-28),
+  so after a Kodi restart the TV stays off (the stop hook's standby) until it is turned on.
 
 ## Status: v0.9.1 — standby check gets its answers; CEC device claim retries (2026-11-26)
 

@@ -13,7 +13,7 @@ Kodi 21 service add-on: HDMI-CEC for a Raspberry Pi 5. It handles TV standby and
 - **Current state** (what is installed, pending live checks) and the review model rule: Claude Code memory for this folder (`MEMORY.md`, loaded at session start).
 
 ## Working rules
-- **Restarts:** ask before every Kodi restart. Kodi's systemd hooks also switch the TV: stop sends it standby, start wakes it and switches it to Kodi.
+- **Restarts:** ask before every Kodi restart. Kodi's systemd hook sends the TV standby when Kodi stops. Its start command (wake the TV and switch it to Kodi) was removed on 2026-11-28; at a Kodi start the add-on switches a TV that is already on.
 - **Plan first:** plan mode before anything non-trivial. No edits without the user's go.
 - **Tests:** run from this folder, always capped:
   `(ulimit -v 3145728; PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 -m pytest -q -p no:cacheprovider tests)`
