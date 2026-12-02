@@ -7,6 +7,25 @@ peripheral must be **disabled** (Settings → System → Input → Peripherals; 
 Since 0.7.0 the add-on itself passes the TV remote's keys to Kodi (the UC Remote 3 uses
 JSON-RPC, unaffected).
 
+## Status: v0.9.4 — log a tune-in that didn't start (2026-12-02)
+
+Offline harness in `tests/`: 422 checks (5 new); 5 planted bugs, each caught.
+
+- **Why:** on 2026-12-01 at 18:38:42 the add-on tuned live channel 470 in again when the TV came
+  back on. The channel plays through another add-on, whose play script Kodi then killed when it
+  didn't stop within 5 s (`script didn't stop in 5 seconds - let's kill it`). Nothing started, but the add-on's
+  log showed only `TV back on Kodi -> tuning in live TV channel 470 again`.
+- **Change:** after a successful `Player.Open`, `_retune` records `(channel, deadline)` in
+  `_retune_check` (under `_pause_lock`). `_on_playback_started` clears it. The watchdog's
+  `_check_retune_started` takes it once the 15 s (`_RETUNE_START_S`) have passed, and logs a
+  warning, `tune-in of live TV channel N didn't start within 15 s (…)`, unless Kodi plays live
+  TV, or Kodi is quitting or stopping the add-on.
+- **Log only, on purpose:** no retry and no delay. On 2026-12-02 a 20 s Kodi freeze came from the
+  other add-on's stream relay stalling (`inputstream.adaptive` waited on it while Kodi closed
+  the player). A retry would add requests to a stalled relay. Tune-ins right after a TV wake
+  played normally, so a delay buys nothing.
+- **Harness:** the fake Kodi's `open_starts` (False: `Player.Open` answers OK but nothing plays).
+
 ## Status: v0.9.3 — keep what the add-on knows across an add-on restart (2026-11-28)
 
 Offline harness in `tests/`: 417 checks (77 new); 47 planted bugs, each caught. The hand-over had
@@ -622,6 +641,7 @@ Working & confirmed live:
 - Posted mute toggles (0.9.3): `_BUILTIN_SYNC_S` (2 s waiting for Kodi to run one),
   `_BUILTIN_SYNC_STEP_S` (0.02 s polling), `_MUTE_POST_LOST_S` (30 s before a fresh marker is
   posted behind a missing one).
+- Tune-in check (0.9.4): `_RETUNE_START_S` (15 s for a channel tuned in again to start).
 - Standby delay: addon setting `standby_delay_minutes` (was set to 1 for testing).
 - `standby_on_unknown_state` (default off) = fire standby even when the displayed source is
   unknown (the user chose the strict/positively-confirmed policy).
@@ -663,6 +683,7 @@ Working & confirmed live:
   to the new copy (5 s limit); Kodi 21's mute workaround runs once per Kodi run; mute toggles
   are posted and confirmed by a marker, never run with "wait" (fixes a Kodi hang when the add-on
   stopped while holding the mute, there since 0.8.0).
+- **0.9.4** — a channel tuned in again that doesn't start playing within 15 s is logged.
 
 ## Open / pending items (as of v0.6.9, 2026-06-09 — session closed here)
 

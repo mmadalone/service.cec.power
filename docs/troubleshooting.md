@@ -148,8 +148,13 @@ setting, so it treats that setting as off.
    - `not tuning in channel N again (gaming mode or stopping)`.
    - `tuning in channel N again failed: …`: Kodi refused, for example because the channel is
      gone.
+3. **Starting.** `tune-in of live TV channel N didn't start within 15 s (Kodi isn't playing it;
+   the channel's add-on or stream may have failed)`: Kodi accepted the channel, but no playback
+   started. This can happen with a TV (PVR) channel whose stream comes from another add-on, for
+   example when that add-on's script is stuck or its stream server doesn't answer. Look for that add-on's lines
+   around the same time in Kodi's log. The add-on doesn't try again.
 
-**If none of these appears:**
+**If none of the step-2 lines appears:**
 - **The add-on hasn't seen the TV show Kodi's input yet.** The TV may have come back on another
   input, or without announcing its input. A key on the TV remote tells the add-on that Kodi's
   input is showing.

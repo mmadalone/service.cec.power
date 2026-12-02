@@ -180,6 +180,7 @@ class FakeKodi:
         self.stops = 0                 # Player.Stop that stopped something
         self.stop_calls = 0            # every Player.Stop request
         self.opens = []
+        self.open_starts = True        # False: Player.Open answers OK but nothing plays
 
     # --- PlayListPlayer: TMSG_MEDIA_STOP / PLAY / PAUSE / UNPAUSE wake the screensaver
     def _wake_screensaver(self):
@@ -206,6 +207,8 @@ class FakeKodi:
             if self.channels is not None and channel not in self.channels:
                 return self._error(-32602, "Invalid params.")
             self.opens.append(channel)
+            if not self.open_starts:
+                return "OK"   # e.g. the channel's stream add-on fails after answering
             self._wake_screensaver()
             self.infobools.update({"Player.HasMedia": True, "Player.HasVideo": True,
                                    "Player.HasAudio": False, "Player.Paused": False,

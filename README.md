@@ -10,7 +10,7 @@ built-in CEC support:
 - It can also mute Kodi while the TV is off (on by default). That is meant for setups where
   Kodi's sound goes to separate speakers rather than through the TV.
 
-Version 0.9.3 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
+Version 0.9.4 · License: GPL-2.0-or-later · [Changelog and engineering notes](CHANGELOG.md)
 
 > **Tested on one setup only:**
 > - Raspberry Pi 5 with Raspberry Pi OS (Debian 13 "trixie")

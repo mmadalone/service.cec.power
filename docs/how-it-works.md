@@ -28,7 +28,8 @@ while modules it imports are cached as bytecode.
 - **The TV power watchdog** (`_power_watch_loop`) wakes once a second, or at once when another
   part of the add-on asks it to. It is the only thread that checks the TV's power, and the one
   that decides the mute for the TV state. (During a speaker-wake boost, the boost applies that
-  decision when it ends.) It also runs the second step of the TV-off actions.
+  decision when it ends.) It also runs the second step of the TV-off actions, and the check
+  that a channel tuned in again has started.
 - **Short-lived threads:**
   - the standby countdown (`_standby_worker`), one per screensaver;
   - the periodic active-source questions (`_periodic_probe_loop`);
@@ -362,7 +363,10 @@ Playback is controlled through JSON-RPC:
 - **Pause and resume:** `Player.PlayPause` with `play: false` / `play: true`. A pause is only
   attempted when Kodi says the stream can be paused (`Player.PauseEnabled`).
 - **Stop:** `Player.Stop`.
-- **Tune in again:** `Player.Open` with `{"item": {"channelid": <id>}}`.
+- **Tune in again:** `Player.Open` with `{"item": {"channelid": <id>}}`. If no playback starts
+  within 15 seconds (`_RETUNE_START_S`) and Kodi isn't playing live TV, the watchdog logs it
+  once (`_check_retune_started`). It only logs: a retry could hit the same failing stream add-on
+  again. Any playback that starts meanwhile, or Kodi stopping the add-on, cancels the check.
 
 **First step, pause** (`_tv_off_stage1`, after the debounce).
 - **When it runs:** after an "off" verdict that found a video playing with a choice other than

@@ -718,3 +718,63 @@ def test_a_return_never_overtakes_a_pause_in_progress(env, monkeypatch):
     env.join_pause_timer()                          # ... and so has the return evaluation
     assert mon._tv_power is True and mon._displayed_pa == "1.0.0.0"
     assert env.kodi.infobools["Player.Paused"] is False      # paused, then resumed
+
+
+# ------------------------------------------- 0.9.4: a tune-in that doesn't start is logged
+NOT_STARTED = "tune-in of live TV channel 12 didn't start within 15 s"
+
+
+def tuned_in_again(env, starts=True):
+    """Live channel 12 stopped at a TV-off, then tuned in again when the TV is back. With
+    starts=False, Kodi accepts Player.Open but nothing plays (a failing stream add-on)."""
+    mon = tv_on_showing_kodi(env)
+    env.play_live(channel=12)
+    tv_turns_off(env)
+    recheck(env)
+    assert env.kodi.stops == 1 and mon._retune_channel == 12
+    env.kodi.open_starts = starts
+    tv_back_on_kodi(env)
+    assert env.kodi.opens == [12]
+    return mon
+
+
+def test_a_tune_in_that_plays_logs_nothing_more(env):
+    tuned_in_again(env)
+    env.run(20)
+    assert NOT_STARTED not in env.log_text()
+
+
+def test_a_tune_in_that_never_starts_is_logged_once_after_15_s(env):
+    mon = tuned_in_again(env, starts=False)
+    env.run(10)
+    assert NOT_STARTED not in env.log_text()
+    env.run(10)
+    assert env.log_text().count(NOT_STARTED) == 1
+    env.run(30)
+    assert env.log_text().count(NOT_STARTED) == 1
+    assert mon._retune_check is None
+    assert env.kodi.opens == [12]                  # logged only: no second tune-in
+
+
+def test_live_tv_playing_without_the_callback_counts_as_started(env):
+    tuned_in_again(env, starts=False)
+    env.play_live(channel=12)                       # plays, but onAVStarted got lost
+    env.run(20)
+    assert NOT_STARTED not in env.log_text()
+
+
+def test_other_playback_starting_first_cancels_the_check(env):
+    tuned_in_again(env, starts=False)
+    env.play_video()
+    env.kodi.player_events.append("onAVStarted")    # you started something else
+    env.run(5)
+    env.stop_playback()
+    env.run(20)
+    assert NOT_STARTED not in env.log_text()
+
+
+def test_no_tune_in_warning_once_kodi_stops_the_add_on(env):
+    tuned_in_again(env, starts=False)
+    env.kodi.abort.set()
+    env.run(20)
+    assert NOT_STARTED not in env.log_text()

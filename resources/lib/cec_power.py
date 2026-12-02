@@ -141,6 +141,9 @@ _TV_OFF_STOPS = (_TV_OFF_STOP, _TV_OFF_STOP_RETUNE)
 # Every Kodi stop also closes the screensaver; a close this soon after our own stop (with the
 # TV off) is ours, so it must not wake the TV.
 _OWN_STOP_TOKEN_S = 30
+# A channel the add-on tunes in again must start playing within this long, or the add-on logs
+# that it didn't (log only: a retry could hit a stalled stream add-on again; see 0.9.4).
+_RETUNE_START_S = 15
 # Stage 2 (stop) runs only this soon after a real change to "off": playback someone starts
 # later while the TV is off is never stopped (it is paused only while Kodi's input is still
 # recorded as shown). Long enough for PseudoTV's next programme, which starts within seconds of
@@ -504,6 +507,8 @@ class CECMonitor(xbmc.Monitor):
         # A live TV channel the add-on stopped when the TV went off: tuned in again when the TV
         # is back on Kodi's input (under _pause_lock).
         self._retune_channel = None
+        # (channel, deadline) of a tune-in that should start playing (under _pause_lock).
+        self._retune_check = None
 
         # TV power watchdog: the only thread that probes the TV's power and that changes the
         # mute for the TV state. _watch_kick wakes it early (TV evidence, playback, settings,
@@ -867,6 +872,7 @@ class CECMonitor(xbmc.Monitor):
         live = has_video and xbmc.getCondVisibility("Pvr.IsPlayingTv")
         if audio_only:
             self._music_seen_at = now
+        self._check_retune_started(now, live)
         if tv is not False:
             if tv and self._off_prev_pa is not None \
                     and len(self._off_rechecks) == len(_TV_OFF_RECHECK_S):
@@ -2106,6 +2112,22 @@ class CECMonitor(xbmc.Monitor):
             return
         self._log("TV back on Kodi -> tuning in live TV channel {0} again".format(channel),
                   force=True)
+        with self._pause_lock:
+            self._retune_check = (channel, time.monotonic() + _RETUNE_START_S)
+
+    def _check_retune_started(self, now, live):
+        """Watchdog: a channel tuned in again that hasn't started playing within
+        _RETUNE_START_S is logged once (for example a stream add-on that failed). Log only."""
+        with self._pause_lock:
+            check = self._retune_check
+            if check is None or now < check[1]:
+                return
+            self._retune_check = None
+        if live or self._stopping or self._quitting or self.abortRequested():
+            return
+        self._log("tune-in of live TV channel {0} didn't start within {1} s (Kodi isn't "
+                  "playing it; the channel's add-on or stream may have failed)".format(
+                      check[0], _RETUNE_START_S), xbmc.LOGWARNING, force=True)
 
     def _take_own_stop_token(self):
         with self._state_lock:
@@ -2113,9 +2135,11 @@ class CECMonitor(xbmc.Monitor):
         return token is not None and time.monotonic() < token
 
     def _on_playback_started(self):
-        # Something new plays: a pending "tune in again" or "resume our pause" is obsolete.
+        # Something new plays: a pending "tune in again" or "resume our pause" is obsolete,
+        # and a tune-in that was waiting to start has started (or been replaced).
         with self._pause_lock:
             self._retune_channel = None
+            self._retune_check = None
         self._we_paused = False
         # New playback: re-evaluate the mute. If we think the TV is off, check now so a wrong
         # "off" can't keep a video silent - not for kept music, whose mute comes off anyway.
