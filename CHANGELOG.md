@@ -11,10 +11,13 @@ JSON-RPC, unaffected).
 
 Offline harness in `tests/`: 422 checks (5 new); 5 planted bugs, each caught.
 
+On-device: installed 2026-12-03 00:15, clean start. The new warning hasn't been seen live yet: no
+live channel was stopped at a TV-off in the first day, and no tune-in has failed since.
+
 - **Why:** on 2026-12-01 at 18:38:42 the add-on tuned live channel 470 in again when the TV came
   back on. The channel plays through another add-on, whose play script Kodi then killed when it
-  didn't stop within 5 s (`script didn't stop in 5 seconds - let's kill it`). Nothing started, but the add-on's
-  log showed only `TV back on Kodi -> tuning in live TV channel 470 again`.
+  didn't stop within 5 s (`script didn't stop in 5 seconds - let's kill it`). Nothing started,
+  but the add-on's log showed only `TV back on Kodi -> tuning in live TV channel 470 again`.
 - **Change:** after a successful `Player.Open`, `_retune` records `(channel, deadline)` in
   `_retune_check` (under `_pause_lock`). `_on_playback_started` clears it. The watchdog's
   `_check_retune_started` takes it once the 15 s (`_RETUNE_START_S`) have passed, and logs a
@@ -33,7 +36,19 @@ its own reviews: a Fable review of the plan found six problems, fixed before the
 and a Fable review of the code found four more, fixed with tests (see "From the plan review" and
 "From the code review" below the hang block). The live checks found a Kodi hang that dates from
 0.8.0 (next item), fixed in this release after its own reviews (listed inside that block).
-On-device verification of the fix pending.
+
+On-device (2026-11-28, on the test box):
+- **Hand-over:** an add-on restart with the TV on Kodi passed the input on (nothing listened for
+  1.3 s). A restart 2 minutes into a screensaver countdown passed on 480 s, and the standby went
+  out on time. An add-on stopped for 7 s was refused (8.1 s, limit 5 s).
+- **Hang fix (installed 20:21):** the scenario that hung Kodi, the add-on turned off for 7 s while
+  it held the mute with the TV off, was run again:
+  - Kodi kept answering (34 of 34 checks, slowest 76 ms), with no "let's kill it";
+  - Kodi was unmuted right after the stop, and the new copy muted it again.
+
+  A quick off and on did the same.
+- **Mute:** a TV-on unmute and a watchdog TV-off mute (`TV off -> Kodi muted` 24 ms after the
+  verdict) both worked through the posted toggle, with no mute flicker at add-on restarts.
 
 - **Kodi hang when the add-on stops while it holds the mute** (since 0.8.0; seen 2026-11-28
   16:33 when the add-on was turned off with the TV off; gdb):
@@ -161,7 +176,17 @@ On-device verification of the fix pending.
 Offline harness in `tests/`: 340 checks (37 new); 24 planted bugs, each caught (plus one that only
 matters together with its twin: the pending flag and the check list each stop forced checks on
 their own). A Fable review of the change and a doc fact-check found problems, fixed below.
-On-device verification pending.
+
+On-device (2026-11-28, on the test box):
+- a quick Kodi restart with the TV still going to standby: left off (`TV is off -> leaving it
+  off`);
+- a Kodi start with the TV woken by the old start hook: the TV's announcement was heard, so `not
+  needed`;
+- the TV turned on while Kodi was stopped, so its announcement went unheard: switched to Kodi
+  10 s after the add-on started;
+- an add-on restart in a running Kodi: `not a Kodi start (add-on restarted) -> skipped`.
+
+The hook's start command was then removed on the test box.
 
 - **Why:** after the reboot on 2026-11-27 the first screensaver standby was skipped
   (`SUPPRESS_UNKNOWN`) and the screensaver then ran for 1.5 h with the TV on. The systemd start
@@ -202,7 +227,18 @@ On-device verification pending.
 Offline harness in `tests/`: 303 checks (27 new); 14 planted bugs, each caught. The fake cec-ctl
 now models cec-ctl's option order and the kernel's reply routing: under the old order the
 behaviour tests fail, not only the order check. A Fable review of the change found two problems
-the new answers could cause (fixed below, with tests). On-device verification pending.
+the new answers could cause (fixed below, with tests).
+
+On-device (2026-11-27/28, on the test box):
+- clean starts, also after a reboot;
+- standby with Kodi on screen fired, and the TV went off and Kodi muted;
+- a TV already off was skipped (`SKIP_TV_OFF`);
+- with the TV on its home screen, `SUPPRESS_OTHER_ACTIVE`;
+- the tested TV answered none of 11 active-source questions, on Kodi or on its home screen;
+- a paused live channel was stopped under the screensaver and tuned in again when the TV came
+  back;
+- an add-on restart took the CEC device without a retry;
+- the next-day log was clean (14.5 h, three standbys).
 
 - **Standby check fixed** (found while writing the docs; older than 0.9.0):
   - The question before a standby ran `cec-ctl --request-active-source -n`. cec-ctl applies
